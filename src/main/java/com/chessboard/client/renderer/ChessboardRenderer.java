@@ -332,7 +332,7 @@ public class ChessboardRenderer implements BlockEntityRenderer<ChessboardBlockEn
         boolean textLike = textRotation || s.logic.pieceFollowsTextRotation();
         ps.pushPose();
         ps.translate(wx, y, wz);
-        ChessboardPieceGeometry.rotateBy(ps, Axis.YP.rotationDegrees(ChessboardPieceGeometry.facingDegrees(s.facing, textLike)));
+        ChessboardPieceGeometry.rotateBy(ps, Axis.YP.rotationDegrees(ChessboardPieceGeometry.facingDegrees(s.facing)));
         // 阵营翻转：条件必须和烘焙路径（ChessboardPieceGeometry#emitPiece）一字不差，
         // 漏掉 flipOverlayBySide 就会出现「拿起时图标突然转 180°」——
         // 选中那一刻这一格从烘焙几何换成这里逐帧画，两条链的差异当场就露出来了。

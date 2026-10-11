@@ -3,6 +3,7 @@ package com.chessboard;
 import com.chessboard.block.ChessboardBlock;
 import com.chessboard.blockentity.ChessboardBlockEntity;
 import com.chessboard.client.renderer.BoardOutlineSuppressor;
+import com.chessboard.client.renderer.ChessboardAnimTracker;
 import com.chessboard.client.renderer.ChessboardRenderer;
 import com.chessboard.client.renderer.ChessboardSectionGeometry;
 import com.chessboard.client.screen.BoardSkinScreen;
@@ -77,6 +78,8 @@ public class ChessboardClient {
         NeoForge.EVENT_BUS.register(ChessboardSectionGeometry.class);
         // 有骰子的棋盘不画选中描边：描边画的就是命中形状，会把骰子那块点击凸起一起框出来
         NeoForge.EVENT_BUS.register(BoardOutlineSuppressor.class);
+        // 棋子落地音效按动画结束时刻播，所以要一个客户端 tick 钩子
+        NeoForge.EVENT_BUS.register(ChessboardAnimTracker.class);
     }
 
     @SubscribeEvent

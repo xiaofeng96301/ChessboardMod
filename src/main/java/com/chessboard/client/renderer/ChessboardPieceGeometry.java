@@ -48,12 +48,20 @@ public final class ChessboardPieceGeometry {
 
     private ChessboardPieceGeometry() {}
 
-    /** 朝向对应的棋子 Y 旋转；text=true 时反向，用于文字始终面向玩家 */
-    public static float facingDegrees(Direction facing, boolean text) {
+    /**
+     * 朝向对应的棋子 Y 旋转 —— 和 blockstate 里模型的 {@code y} 一致（南北向的棋盘看不出差别，
+     * 东西向的一定要对上，否则棋子整体转 90° 落在错格上）。
+     *
+     * <p><b>文字（汉字、飞机图标）走同一条</b>：谁朝哪一边由 {@link #emitPiece} 里的「阵营翻转」
+     * （按 {@code side} 转 180）决定。以前这里对文字另外反了 180°（说法是「让文字面向玩家」），
+     * 但那和阵营翻转是两套规则 —— 东西朝向上正好一边抵消、一边叠加，表现就是东西朝向的象棋
+     * 一侧正常、另一侧整个字倒过来（2026-10-08 删掉）。
+     */
+    public static float facingDegrees(Direction facing) {
         return switch (facing) {
-            case WEST -> text ? 90 : -90;
+            case WEST -> -90;
             case NORTH -> 180;
-            case EAST -> text ? -90 : 90;
+            case EAST -> 90;
             default -> 0;
         };
     }
@@ -546,7 +554,7 @@ public final class ChessboardPieceGeometry {
         boolean textLike = textRotation || g.pieceFollowsTextRotation();
         ps.pushPose();
         ps.translate(ec.ox + wx, ec.oy + g.pieceHeight() + extraLift, ec.oz + wz);
-        rotateBy(ps, Axis.YP.rotationDegrees(facingDegrees(facing, textLike)));
+        rotateBy(ps, Axis.YP.rotationDegrees(facingDegrees(facing)));
         if (textLike && g.flipOverlayBySide() && g.side(piece) != 0) rotateBy(ps, Axis.YP.rotationDegrees(180));
         if (g.pieceFlipX(piece)) rotateBy(ps, Axis.XP.rotationDegrees(180));
         float ry = g.pieceYRotation(piece);

@@ -1,16 +1,27 @@
 package com.chessboard.client.renderer;
 
-import com.chessboard.blockentity.ChessboardBlockEntity;
+import com.chessboard.SkinData;
 import com.chessboard.api.BoardGameLogic;
 import com.chessboard.api.DiceBoard;
+import com.chessboard.block.ChessboardBlock;
+import com.chessboard.blockentity.ChessboardBlockEntity;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.SoundType;
+import net.minecraft.world.level.block.state.BlockState;
+import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -36,6 +47,13 @@ public final class ChessboardAnimTracker {
     public static final int WIN_ANIM_MS = 1100;
 
     private final Map<BlockPos, BoardAnim> boards = new HashMap<>();
+
+    /** 等着播的「棋子落地」音效（走子动画结束时按材质播，见 {@link #schedulePlaceSound}） */
+    private final List<PendingSound> pendingSounds = new ArrayList<>();
+
+    /** 待播音效：到 {@code due}（毫秒）时在 (x,y,z) 播一声 */
+    private record PendingSound(long due, double x, double y, double z, SoundEvent sound,
+                                float volume, float pitch) {}
 
     private ChessboardAnimTracker() {}
 
@@ -124,6 +142,10 @@ public final class ChessboardAnimTracker {
                 a.rollMs = now;
             }
             a.moveMs = now;
+            // 走子动画结束（棋子落地）时给一声「放下方块」的音效，材质跟着棋子当前用的方块走
+            if (!mv.isEmpty() && a.toRow >= 0 && a.toCol >= 0) {
+                schedulePlaceSound(be, g, mv.piece(), a.toRow, a.toCol, now + g.pieceMoveMs());
+            }
             System.arraycopy(pieces, 0, a.prevPieces, 0, total);
         }
 
@@ -146,6 +168,57 @@ public final class ChessboardAnimTracker {
         }
 
         recompute(a, now);
+    }
+
+    /**
+     * 排一声「棋子落地」的音效。
+     *
+     * <p>位置取落点那一格的格心（和棋子画在同一个位置）；音效和音量/音调都按<b>棋子当前用的方块</b>取 ——
+     * 皮肤槽里放的哪个方块就发哪个方块的放置音（和原版 {@code BlockItem} 放方块时同一套公式：
+     * 音量 {@code (volume+1)/2}、音调 {@code pitch*0.8}），没设皮肤时用默认的<b>去皮橡木</b>。
+     */
+    private void schedulePlaceSound(ChessboardBlockEntity be, BoardGameLogic g, int piece,
+                                    int row, int col, long due) {
+        Level level = Minecraft.getInstance().level;
+        if (level == null || !level.isClientSide()) return;
+        float[] grid = new float[2];
+        ChessboardPieceGeometry.gridPos(g, facingOf(be), row, col, grid);
+        BlockPos pos = be.getBlockPos();
+        SoundType st = materialFor(be, g, piece).getSoundType();
+        pendingSounds.add(new PendingSound(due,
+                pos.getX() + grid[0], pos.getY() + g.pieceHeight(), pos.getZ() + grid[1],
+                st.getPlaceSound(), (st.getVolume() + 1f) / 2f, st.getPitch() * 0.8f));
+    }
+
+    /** 这颗棋子当前用的材质：皮肤槽里设了就用那个方块，否则默认去皮橡木（棋盘边框那个木头） */
+    private static BlockState materialFor(ChessboardBlockEntity be, BoardGameLogic g, int piece) {
+        String[] skins = be.skins();
+        int slot = SkinData.slotFor(g, piece);
+        String id = slot >= 0 && slot < skins.length ? skins[slot] : null;
+        BlockState state = id == null ? null : SkinData.stateOf(id);
+        return state != null ? state : Blocks.STRIPPED_OAK_LOG.defaultBlockState();
+    }
+
+    private static net.minecraft.core.Direction facingOf(ChessboardBlockEntity be) {
+        return be.getBlockState().getValue(ChessboardBlock.FACING);
+    }
+
+    /** 客户端每 tick 一次：把到点的落地音效播掉（主线程，和 {@link #update} 同一个线程） */
+    @SubscribeEvent
+    public static void onClientTick(ClientTickEvent.Post event) {
+        List<PendingSound> queue = INSTANCE.pendingSounds;
+        if (queue.isEmpty()) return;
+        Level level = Minecraft.getInstance().level;
+        if (level == null) return;
+        long now = System.currentTimeMillis();
+        Iterator<PendingSound> it = queue.iterator();
+        while (it.hasNext()) {
+            PendingSound p = it.next();
+            if (p.due() > now) continue;
+            it.remove();
+            level.playLocalSound(p.x(), p.y(), p.z(), p.sound(), SoundSource.BLOCKS,
+                    p.volume(), p.pitch(), false);
+        }
     }
 
     /** 依据当前动画状态重算每格截止时刻 */
