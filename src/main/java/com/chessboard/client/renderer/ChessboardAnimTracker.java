@@ -51,29 +51,32 @@ public final class ChessboardAnimTracker {
     /** 等着播的「棋子落地」音效（走子动画结束时按材质播，见 {@link #schedulePlaceSound}） */
     private final List<PendingSound> pendingSounds = new ArrayList<>();
 
-    /** 待播音效：到 {@code due}（毫秒）时在 (x,y,z) 播一声 */
-    private record PendingSound(long due, double x, double y, double z, SoundEvent sound,
+    /** 待播音效：到轨迹终点时在 (x,y,z) 播一声 */
+    private record PendingSound(ChessboardBlockEntity owner, PieceTracks.Track flight, double x, double y, double z, SoundEvent sound,
                                 float volume, float pitch) {}
 
     private ChessboardAnimTracker() {}
 
     /** 单块棋盘的动画状态（包内可见，供 {@link ChessboardRenderer} 读取） */
     static final class BoardAnim {
+        ChessboardBlockEntity owner;
         BlockPos pos;
         BoardGameLogic logic;
         int[] prevPieces;
-        int prevSelRow = -1, prevSelCol = -1;
-        int unselRow = -1, unselCol = -1;
-        int fromRow = -1, fromCol = -1, toRow = -1, toCol = -1;
-        /** 被搬走的是「值等于它」的那一颗（0 = 没有）。堆叠里拿走的未必是第 0 颗，渲染器要靠它挑出飞行中的那一颗 */
-        int movePiece;
+        final PieceTracks tracks = new PieceTracks();
         int flipRow = -1, flipCol = -1;
         int[] winCells;
-        long selMs, unselMs, moveMs, flipMs, winMs;
+        long flipMs, winMs;
         /** 飞行棋骰子上一次被掷出的时刻（0 = 从未掷过） */
         long rollMs;
+        int lastSequence;
         /** 每格期望由渲染器绘制：0 = 交给几何烘焙，非 0 = 渲染器画。只在数据变化时重算（见 {@link #recompute}） */
         long[] dynamicUntil;
+        int[] renderCells = RenderCells.EMPTY, winIndex = RenderCells.EMPTY;
+
+        void refreshCells() {
+            renderCells = RenderCells.collect(dynamicUntil, curExcluded, prevExcluded);
+        }
         /**
          * 最近两代「几何快照的排除集」。
          *
@@ -94,40 +97,48 @@ public final class ChessboardAnimTracker {
      * 调用方随后需要 {@link #markDirty} 一次。
      */
     public void update(ChessboardBlockEntity be) {
+        updateAt(be, System.nanoTime() / 1_000_000L);
+    }
+
+    void updateAt(ChessboardBlockEntity be, long now) {
         BlockPos pos = be.getBlockPos();
         BoardGameLogic g = be.gameLogic();
         int total = g.rows() * g.cols();
         int[] pieces = be.pieces();
         int selRow = be.selRow(), selCol = be.selCol();
-        long now = System.currentTimeMillis();
 
         BoardAnim a = boards.get(pos);
-        if (a == null || a.prevPieces == null || a.prevPieces.length != total) {
+        boolean baseline = a == null || a.owner != be || a.logic != g || a.prevPieces.length != total;
+        if (baseline) {
             a = new BoardAnim();
+            a.owner = be;
             a.pos = pos;
             a.prevPieces = pieces.clone();
             a.dynamicUntil = new long[total];
-            a.prevSelRow = selRow;
-            a.prevSelCol = selCol;
-            a.logic = g;
             boards.put(pos, a);
-            return;
         }
         a.logic = g;
 
         boolean changed = !Arrays.equals(pieces, a.prevPieces);
+        var signal = new MotionSignal(be.motionSeq(), be.motionFrom(), be.motionTo(), be.motionPiece());
+        var move = signal.move(a.lastSequence, baseline, g, a.prevPieces, pieces);
+        if (signal.roll(a.lastSequence, baseline, g)) a.rollMs = now;
+        a.lastSequence = signal.sequence();
+        var previousTracks = a.tracks.snapshot();
+        var flight = a.tracks.update(g, new PieceTracks.Geometry() {
+            public void grid(int cell, float[] out) {
+                ChessboardPieceGeometry.gridPos(g, facingOf(be), cell / g.cols(), cell % g.cols(), out);
+            }
+            public float height(int index) { return ChessboardPieceGeometry.stackLift(g, index); }
+        }, now, a.prevPieces, pieces, changed, selRow < 0 ? -1 : selRow * g.cols() + selCol, be.selIdx(), move);
+        var active = a.tracks.snapshot();
+        if (active != previousTracks && !pendingSounds.isEmpty()) {
+            // 未落地就被撤销或改向的轨迹失效；已经落地、尚待下一 tick 发声的仍保留。
+            pendingSounds.removeIf(sound -> sound.owner() == be && sound.flight().end() > now
+                    && !containsTrack(active, sound.flight()));
+        }
+        if (flight != null) schedulePlaceSound(be, g, flight);
         if (changed) {
-            a.fromRow = a.fromCol = a.toRow = a.toCol = -1;
-            // 源格 / 落点 / 被搬走的那一颗（按颗数比，认法见 BoardGameLogic#detectMove）。
-            // 源格非空也要播 —— 从叠里拿走一颗就是这样：留下的那几颗照旧烘进几何，
-            // 渲染器只画落点那一格、并把飞行中的那颗从落点里挖掉，两边不重不漏。
-            BoardGameLogic.Move mv = BoardGameLogic.detectMove(g, a.prevPieces, pieces);
-            a.movePiece = mv.piece();
-            int cols = g.cols();
-            a.fromRow = mv.isEmpty() ? -1 : mv.fromCell() / cols;
-            a.fromCol = mv.isEmpty() ? -1 : mv.fromCell() % cols;
-            a.toRow = mv.isEmpty() ? -1 : mv.toCell() / cols;
-            a.toCol = mv.isEmpty() ? -1 : mv.toCell() % cols;
             // 暗棋翻面：由棋类自己认（BoardGameLogic#isFlipTransition），这里不再 instanceof
             a.flipRow = a.flipCol = -1;
             for (int i = 0; i < total; i++) {
@@ -136,38 +147,30 @@ public final class ChessboardAnimTracker {
                     break;
                 }
             }
-            // 骰子点数变了 → 播翻滚动画（哪个格是骰子、动画多长都问 DiceBoard）
-            if (g instanceof DiceBoard db
+            // 旧版没有事件序号，只能根据点数变化推断。
+            if (signal.sequence() == 0 && g instanceof DiceBoard db
                     && a.prevPieces[db.diceCell()] != pieces[db.diceCell()]) {
                 a.rollMs = now;
             }
-            a.moveMs = now;
-            // 走子动画结束（棋子落地）时给一声「放下方块」的音效，材质跟着棋子当前用的方块走
-            if (!mv.isEmpty() && a.toRow >= 0 && a.toCol >= 0) {
-                schedulePlaceSound(be, g, mv.piece(), a.toRow, a.toCol, now + g.pieceMoveMs());
-            }
+
             System.arraycopy(pieces, 0, a.prevPieces, 0, total);
         }
 
-        if (a.prevSelRow != selRow || a.prevSelCol != selCol) {
-            // 同一次变化里棋子没动过 → 是单纯的取消选中，记录回落动画的起点
-            if (!changed && a.prevSelRow >= 0) {
-                a.unselRow = a.prevSelRow; a.unselCol = a.prevSelCol; a.unselMs = now;
-            }
-            a.selMs = now;
-            a.prevSelRow = selRow; a.prevSelCol = selCol;
-        }
-
-        // 胜利（或将军提示）要表演的格子；只在数据变化时算一次，而非每帧
-        int[] win = g.winCells(pieces);
-        // 开关是棋盘自己的属性（五子棋默认关、其余默认开），跟着方块实体同步过来
-        if (win != null && !be.winFx()) win = null;
+        // 棋盘未开启胜利效果时跳过计算。
+        int[] win = be.winFx() ? g.winCells(pieces) : null;
         if (!Arrays.equals(win, a.winCells)) {
             a.winCells = win != null ? win.clone() : null;
-            if (win != null) a.winMs = now;
+            a.winIndex = RenderCells.winIndex(total, win);
+            if (win != null) a.winMs = baseline ? now - WIN_ANIM_MS : now;
         }
 
         recompute(a, now);
+        a.refreshCells();
+    }
+
+    private static boolean containsTrack(PieceTracks.Track[] active, PieceTracks.Track flight) {
+        for (var track : active) if (track == flight) return true;
+        return false;
     }
 
     /**
@@ -177,15 +180,15 @@ public final class ChessboardAnimTracker {
      * 皮肤槽里放的哪个方块就发哪个方块的放置音（和原版 {@code BlockItem} 放方块时同一套公式：
      * 音量 {@code (volume+1)/2}、音调 {@code pitch*0.8}），没设皮肤时用默认的<b>去皮橡木</b>。
      */
-    private void schedulePlaceSound(ChessboardBlockEntity be, BoardGameLogic g, int piece,
-                                    int row, int col, long due) {
+    private void schedulePlaceSound(ChessboardBlockEntity be, BoardGameLogic g, PieceTracks.Track flight) {
+        int piece = flight.piece(), row = flight.cell() / g.cols(), col = flight.cell() % g.cols();
         Level level = Minecraft.getInstance().level;
         if (level == null || !level.isClientSide()) return;
         float[] grid = new float[2];
         ChessboardPieceGeometry.gridPos(g, facingOf(be), row, col, grid);
         BlockPos pos = be.getBlockPos();
         SoundType st = materialFor(be, g, piece).getSoundType();
-        pendingSounds.add(new PendingSound(due,
+        pendingSounds.add(new PendingSound(be, flight,
                 pos.getX() + grid[0], pos.getY() + g.pieceHeight(), pos.getZ() + grid[1],
                 st.getPlaceSound(), (st.getVolume() + 1f) / 2f, st.getPitch() * 0.8f));
     }
@@ -206,16 +209,20 @@ public final class ChessboardAnimTracker {
     /** 客户端每 tick 一次：把到点的落地音效播掉（主线程，和 {@link #update} 同一个线程） */
     @SubscribeEvent
     public static void onClientTick(ClientTickEvent.Post event) {
-        List<PendingSound> queue = INSTANCE.pendingSounds;
+        INSTANCE.playDue(System.nanoTime() / 1_000_000L);
+    }
+
+    void playDue(long now) {
+        List<PendingSound> queue = pendingSounds;
         if (queue.isEmpty()) return;
         Level level = Minecraft.getInstance().level;
-        if (level == null) return;
-        long now = System.currentTimeMillis();
+        if (level == null) { queue.clear(); return; }
         Iterator<PendingSound> it = queue.iterator();
         while (it.hasNext()) {
             PendingSound p = it.next();
-            if (p.due() > now) continue;
+            if (p.flight().end() > now) continue;
             it.remove();
+            if (level.getBlockEntity(p.owner().getBlockPos()) != p.owner()) continue;
             level.playLocalSound(p.x(), p.y(), p.z(), p.sound(), SoundSource.BLOCKS,
                     p.volume(), p.pitch(), false);
         }
@@ -228,16 +235,11 @@ public final class ChessboardAnimTracker {
         long[] d = a.dynamicUntil;
         Arrays.fill(d, 0L);
 
-        // 选中抬起：选中期间一直动态
-        if (a.prevSelRow >= 0) {
-            int c = a.prevSelRow * cols + a.prevSelCol;
-            if (c >= 0 && c < d.length) d[c] = Long.MAX_VALUE;
+        for (PieceTracks.Track t : a.tracks.snapshot()) {
+            if (t.at(now) == PieceTracks.Phase.REST) continue;
+            long until = t.phase() == PieceTracks.Phase.RISING ? Long.MAX_VALUE : t.end();
+            d[t.cell()] = Math.max(d[t.cell()], until);
         }
-        // 取消选中回落
-        mark(d, a.unselRow, a.unselCol, cols, a.unselMs + g.pieceLiftMs(), now);
-        // 走子/吃子：只动态终点。起点（含「从叠里拿走一颗、还剩几颗」的情况）不必动态 ——
-        // 数据已经变了，重建后的几何里就是剩下的那几颗，静止姿态、不需要逐帧画。
-        mark(d, a.toRow, a.toCol, cols, a.moveMs + g.pieceMoveMs(), now);
         // 暗棋翻面
         mark(d, a.flipRow, a.flipCol, cols, a.flipMs + g.pieceFlipMs(), now);
         // 骰子翻滚：骰子格交还给渲染器逐帧画
@@ -261,7 +263,8 @@ public final class ChessboardAnimTracker {
 
     /** 渲染器兜底：确保条目存在（只建基线，不触发动画、无需重建几何） */
     public void ensureBaseline(ChessboardBlockEntity be) {
-        if (boards.containsKey(be.getBlockPos())) return;
+        BoardAnim current = boards.get(be.getBlockPos());
+        if (current != null && current.owner == be && current.logic == be.gameLogic()) return;
         update(be); // 首次调用只记录基线后返回
     }
 
@@ -287,7 +290,7 @@ public final class ChessboardAnimTracker {
      */
     public boolean[] exclusionSnapshot(BlockPos pos, int total) {
         BoardAnim a = boards.get(pos);
-        if (a == null || a.dynamicUntil == null) return new boolean[total];
+        if (a == null || a.dynamicUntil == null || a.dynamicUntil.length != total) return new boolean[total];
         if (a.prevExcluded == null || a.prevExcluded.length != total) a.prevExcluded = new boolean[total];
         if (a.curExcluded == null || a.curExcluded.length != total) a.curExcluded = new boolean[total];
         boolean[] tmp = a.prevExcluded;
@@ -296,6 +299,7 @@ public final class ChessboardAnimTracker {
         for (int i = 0; i < total; i++) {
             a.curExcluded[i] = a.dynamicUntil[i] != 0;
         }
+        a.refreshCells();
         return a.curExcluded.clone(); // 副本交给 worker 线程只读
     }
 
@@ -332,9 +336,9 @@ public final class ChessboardAnimTracker {
      * 之前靠计时器 / 重建代数握手来交还，都会因为重建请求被吞掉而让棋子消失。
      */
     public void tick() {
-        if (boards.isEmpty()) return;
         Level level = Minecraft.getInstance().level;
         if (level == null) {
+            pendingSounds.clear();
             boards.clear();
             return;
         }
@@ -342,7 +346,7 @@ public final class ChessboardAnimTracker {
         while (it.hasNext()) {
             Map.Entry<BlockPos, BoardAnim> e = it.next();
             // 方块实体已消失（区块卸载/棋盘被拆）→ 清理
-            if (!(level.getBlockEntity(e.getKey()) instanceof ChessboardBlockEntity)) {
+            if (level.getBlockEntity(e.getKey()) != e.getValue().owner) {
                 it.remove();
             }
         }

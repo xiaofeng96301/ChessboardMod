@@ -16,7 +16,6 @@ public class TicTacToeLogic implements PlaceGameLogic {
 
     private final float offset;
     private final float span;
-    private int nextSide = 0;
 
     public TicTacToeLogic(float offset, float span) {
         this.offset = offset;
@@ -29,7 +28,6 @@ public class TicTacToeLogic implements PlaceGameLogic {
     @Override
     public void initBoard(int[] p) {
         Arrays.fill(p, 0);
-        nextSide = 0;
     }
 
     @Override public String pieceName(int piece) { return ""; }
@@ -54,9 +52,6 @@ public class TicTacToeLogic implements PlaceGameLogic {
     @Override public boolean pieceFlipX(int piece) { return piece == X; }
     @Override public float pieceHeight() { return 1.002f / 16f; }
 
-    @Override public int nextStone() { return nextSide == 0 ? O : X; }
-
-    @Override public void toggleSide() { nextSide ^= 1; }
-
-    @Override public void onUndo() { toggleSide(); }
+    @Override public int firstStone() { return O; }
+    @Override public int secondStone() { return X; }
 }

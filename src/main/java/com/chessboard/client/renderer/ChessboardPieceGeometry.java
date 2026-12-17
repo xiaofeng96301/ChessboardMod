@@ -3,6 +3,7 @@ package com.chessboard.client.renderer;
 import com.chessboard.ChessboardMod;
 import com.chessboard.SkinData;
 import com.chessboard.api.BoardGameLogic;
+import com.chessboard.client.compat.MaterialInfoAdapter;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.QuadInstance;
@@ -29,12 +30,7 @@ import net.neoforged.neoforge.client.model.ao.EnhancedBlockModelLighter;
 import org.joml.Matrix4f;
 import org.joml.Quaternionfc;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Method;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 棋子几何的共用工具 —— 方块实体渲染器与区块几何两条路径必须用同一份实现，
@@ -46,7 +42,57 @@ public final class ChessboardPieceGeometry {
     /** 模型变体选择用的固定种子：棋子模型都是单变体，这样取值即可 */
     private static final long MODEL_SEED = 42L;
 
+    /** 仅替换内置棋石的无剔除面；其他模型（含资源包改用的其他贴图）原样走 JSON。 */
+    private static List<BakedQuad> pieceFaces(BlockStateModelPart part) {
+        var original = part.getQuads(null);
+        if (original.isEmpty()) return original;
+        var material = original.get(0).materialInfo();
+        var id = material.sprite().contents().name();
+        if (!"chessboard_stone".equals(id.getNamespace())) return original;
+        int slot = switch (id.getPath()) {
+            case "block/black" -> 0;
+            case "block/white" -> 1;
+            case "block/gray" -> 2;
+            default -> -1;
+        };
+        return slot < 0 ? original : GomokuQuads.forMaterial(slot, material);
+    }
+
     private ChessboardPieceGeometry() {}
+
+    // 在同一块棋盘内，预算和发射复用完全相同的模型采样，避免二次随机选模或重复烘焙。
+    private record Batch(Direction direction, List<BakedQuad> quads) {}
+
+    private static List<Batch> collect(List<BlockStateModelPart> parts, boolean piece) {
+        List<Batch> result = new ObjectArrayList<>();
+        for (var part : parts) {
+            for (Direction d : DIRECTIONS) {
+                var faces = part.getQuads(d);
+                if (!faces.isEmpty()) result.add(new Batch(d, faces));
+            }
+            var faces = piece ? pieceFaces(part) : part.getQuads(null);
+            if (!faces.isEmpty()) result.add(new Batch(null, faces));
+        }
+        return result;
+    }
+
+    private static List<Batch> batches(EmitContext ec, BlockState state) {
+        return ec.batches.computeIfAbsent(state, key -> {
+            ec.parts.clear();
+            ec.models.get(key).collectParts(ec.region, ec.boardPos, key, RandomSource.create(MODEL_SEED), ec.parts);
+            return collect(ec.parts, true);
+        });
+    }
+
+    private static long cost(List<Batch> batches) {
+        long count = 0;
+        for (Batch batch : batches) count += batch.quads().size();
+        return count;
+    }
+
+    static long pieceCost(EmitContext ec, BlockState state) {
+        return state == null ? 0 : cost(batches(ec, state));
+    }
 
     /**
      * 朝向对应的棋子 Y 旋转 —— 和 blockstate 里模型的 {@code y} 一致（南北向的棋盘看不出差别，
@@ -153,7 +199,11 @@ public final class ChessboardPieceGeometry {
      * 贴图由动态皮肤按 {@link SkinData#slotFor} 的槽位单独覆盖。
      */
     public static BlockState stateFor(BoardGameLogic g, int piece) {
-        PieceModels m = PieceModels.of(g);
+        return stateFor(g, piece, false);
+    }
+
+    public static BlockState stateFor(BoardGameLogic g, int piece, boolean classic) {
+        PieceModels m = PieceModels.of(g, classic);
         BlockState s = m == null ? null : m.model(g, piece);
         return s != null ? s : ChessboardMod.CHESS_PIECE_MODEL.get().defaultBlockState();
     }
@@ -163,7 +213,11 @@ public final class ChessboardPieceGeometry {
      * 汉字已做成贴图，可与棋子一起烘焙进区块几何。
      */
     public static BlockState charStateFor(BoardGameLogic g, int piece) {
-        PieceModels m = PieceModels.of(g);
+        return charStateFor(g, piece, false);
+    }
+
+    public static BlockState charStateFor(BoardGameLogic g, int piece, boolean classic) {
+        PieceModels m = PieceModels.of(g, classic);
         return m == null ? null : m.overlay(g, piece);
     }
 
@@ -282,121 +336,15 @@ public final class ChessboardPieceGeometry {
             float lv = (UVPair.unpackV(packed) - ov0) / (ov1 - ov0);
             uv[i] = UVPair.pack(nu0 + lu * (nu1 - nu0), nv0 + lv * (nv1 - nv0));
         }
-        BakedQuad.MaterialInfo skinInfo = materialInfoWithSprite(mi, skin);
+        BakedQuad.MaterialInfo skinInfo = MATERIALS.withSprite(mi, skin);
         if (skinInfo == null) return q; // 反射没成功：少一层皮肤，好过崩游戏
         return new BakedQuad(q.position0(), q.position1(), q.position2(), q.position3(),
                 uv[0], uv[1], uv[2], uv[3], q.direction(), skinInfo);
     }
 
-    // ── 跨版本的 MaterialInfo 重建（只能反射，见下） ──
-
-    /** 已解析的取值方法（按方法名缓存；懒加载，只在真上皮肤时用） */
-    private static final Map<String, Method> MI_GETTERS = new ConcurrentHashMap<>();
-    /** MaterialInfo 的构造：按参数个数分版本缓存 */
-    private static final Map<Integer, Constructor<?>> MI_CTORS = new ConcurrentHashMap<>();
-    private static final Set<Integer> MI_CTORS_BAD = ConcurrentHashMap.newKeySet();
-
-    /**
-     * 复制一个 {@code MaterialInfo}，只把贴图换成皮肤。
-     *
-     * <p><b>这里必须走反射</b>：两版的组件根本不是一套东西，直接构造没法同时兼容 ——
-     * <pre>
-     * 26.1.2: sprite, layer, itemRenderType, tintIndex, shade, lightEmission, ambientOcclusion
-     * 26.3  : sprite, layer, itemRenderType, itemGlintRenderType, itemGlintSpecialRenderType,
-     *         tintIndex, shadeDirectionOverride, lightEmission
-     * </pre>
-     * 而且 {@code ambientOcclusion()} / {@code shade()} 这两个取值方法 26.3 已经删了
-     * （折进新的组件设计），所以取值也得按名字反射找 —— 编译期写死任何一个版本的方法名，
-     * 另一个版本就是运行期 {@code NoSuchMethodError}（2026-09-26 的崩溃就是 {@code shade()}）。
-     *
-     * <p>按「构造参数个数」分支：7 = 26.1.2，8 = 26.3。取不到的组件用默认值
-     * （shade / AO 取 true，lightEmission 取 0，26.3 的 glint 相关取 null —— 我们的方块
-     * 不发光、不附魔光效，这几个值不影响观感）。
-     *
-     * <p>任何一步失败都返回 {@code null}，由调用方退回原四边形：<b>宁可这层皮肤不生效，
-     * 也不能崩</b>。解析结果全部缓存，反射调用只在「设了皮肤」的区块重建里发生。
-     */
-    private static BakedQuad.MaterialInfo materialInfoWithSprite(BakedQuad.MaterialInfo mi, TextureAtlasSprite skin) {
-        Constructor<?> ctor = materialInfoCtor();
-        if (ctor == null) return null;
-        try {
-            Class<?>[] pt = ctor.getParameterTypes();
-            Object[] args;
-            if (pt.length == 7) {
-                args = new Object[]{skin, get(mi, "layer"), get(mi, "itemRenderType"),
-                        get(mi, "tintIndex"), getOr(mi, "shade", Boolean.TRUE),
-                        getOr(mi, "lightEmission", 0), getOr(mi, "ambientOcclusion", Boolean.TRUE)};
-            } else if (pt.length == 8) {
-                args = new Object[]{skin, get(mi, "layer"), get(mi, "itemRenderType"),
-                        get(mi, "itemGlintRenderType"), get(mi, "itemGlintSpecialRenderType"),
-                        get(mi, "tintIndex"), get(mi, "shadeDirectionOverride"),
-                        getOr(mi, "lightEmission", 0)};
-            } else {
-                return null;
-            }
-            return (BakedQuad.MaterialInfo) ctor.newInstance(args);
-        } catch (ReflectiveOperationException | RuntimeException e) {
-            return null;
-        }
-    }
-
-    /** MaterialInfo 的构造：两版参数个数不同，按个数挑一个能用的 */
-    private static Constructor<?> materialInfoCtor() {
-        for (int n : new int[]{7, 8}) {
-            Constructor<?> c = MI_CTORS.get(n);
-            if (c != null) return c;
-            if (MI_CTORS_BAD.contains(n)) continue;
-            try {
-                Constructor<?> found = findCtorByArity(BakedQuad.MaterialInfo.class, n);
-                if (found != null) {
-                    found.setAccessible(true);
-                    MI_CTORS.put(n, found);
-                    return found;
-                }
-                MI_CTORS_BAD.add(n);
-            } catch (RuntimeException e) {
-                MI_CTORS_BAD.add(n);
-            }
-        }
-        return null;
-    }
-
-    private static Constructor<?> findCtorByArity(Class<?> cls, int arity) {
-        for (Constructor<?> c : cls.getDeclaredConstructors()) {
-            if (c.getParameterCount() == arity) return c;
-        }
-        return null;
-    }
-
-    /** 反射取组件值；取不到抛异常（由调用方兜底成 null） */
-    private static Object get(Object mi, String name) throws ReflectiveOperationException {
-        Method m = MI_GETTERS.get(name);
-        if (m == null) {
-            m = mi.getClass().getMethod(name);
-            MI_GETTERS.put(name, m);
-        }
-        return m.invoke(mi);
-    }
-
-    /** 反射取组件值，取不到就用默认（该组件在当前版本不存在时属于正常情况） */
-    private static Object getOr(Object mi, String name, Object fallback) {
-        try {
-            return get(mi, name);
-        } catch (ReflectiveOperationException | RuntimeException e) {
-            return fallback;
-        }
-    }
-
-    /**
-     * 这个四边形要不要走环境光遮蔽（平滑光照）—— 决定用光照器的哪个准备方法。
-     *
-     * <p>{@code ambientOcclusion()} 26.3 已删，所以同样只能反射取；取不到按 {@code true}，
-     * 因为方块模型默认就是 AO，我们自己的模型也是。
-     */
-    private static boolean ambientOcclusion(BakedQuad.MaterialInfo mi) {
-        Object v = getOr(mi, "ambientOcclusion", Boolean.TRUE);
-        return v instanceof Boolean b ? b : Boolean.TRUE;
-    }
+    private static final MaterialInfoAdapter<BakedQuad.MaterialInfo, TextureAtlasSprite> MATERIALS =
+            new MaterialInfoAdapter<>(BakedQuad.MaterialInfo.class, TextureAtlasSprite.class,
+                    detail -> ChessboardMod.LOGGER.warn("[chessboard] MaterialInfo 适配失败，回退原面或默认 AO：{}", detail));
 
     /**
      * 给棋盘本体叠一层皮肤。
@@ -417,8 +365,8 @@ public final class ChessboardPieceGeometry {
      * <p>这样<b>不用碰 RenderShape、也不用改方块状态</b>：原版棋盘照常渲染，破坏进度也还在；
      * 没设皮肤的棋盘更是一个顶点都不会多画。
      */
-    public static void emitBoardSkin(EmitContext ec, BlockState boardState, TextureAtlasSprite skin) {
-        if (skin == null) return;
+    static boolean emitBoardSkin(EmitContext ec, BlockState boardState, TextureAtlasSprite skin, SectionBudget budget) {
+        if (skin == null) return true;
         ec.lighter.reset(); // 必须：把 cache 注入 AO 计算器，否则 prepareQuad* 会 NPE
         ec.parts.clear();
         ec.models.get(boardState).collectParts(ec.region, ec.boardPos, boardState,
@@ -426,13 +374,12 @@ public final class ChessboardPieceGeometry {
 
         // 两个列表都要走：立方体模型（SingleVariant）实测把**全部**四边形都放在
         // getQuads(null) 里，getQuads(d) 恒为空 —— 只遍历后者会一个面都发不出来。
+        List<Batch> batches = collect(ec.parts, false);
+        if (!budget.reserve(cost(batches))) return false;
         int emitted = 0;
         ec.nullDir = 0;
-        for (BlockStateModelPart part : ec.parts) {
-            for (Direction d : BOARD_SKIN_FACES) {
-                emitted += emitBoardQuads(ec, part.getQuads(d), d, boardState, skin);
-            }
-            emitted += emitBoardQuads(ec, part.getQuads(null), null, boardState, skin);
+        for (Batch batch : batches) {
+            emitted += emitBoardQuads(ec, batch.quads(), batch.direction(), boardState, skin);
         }
         // 只在出问题时说话。正常情况一个字都不打 —— 每个区块重建都会走到这里，平时刷屏没用。
         // 这两个分支正是「设了棋盘皮肤却看不出变化」的全部已知成因：
@@ -443,6 +390,7 @@ public final class ChessboardPieceGeometry {
             ChessboardMod.LOGGER.debug("[chessboard] 棋盘皮肤有 {} 个面没有方向 @{}，"
                     + "只能原地重发（会和平面的原版重合）", ec.nullDir, ec.boardPos);
         }
+        return true;
     }
 
     /**
@@ -510,14 +458,7 @@ public final class ChessboardPieceGeometry {
         final float ox, oy, oz;
         /** 诊断用：皮肤发射时遇到多少个没有面方向的四边形（正常应为 0） */
         int nullDir;
-        /**
-         * 这块棋盘已经为<b>棋子</b>发了多少个四边形（棋盘本体不算）。
-         *
-         * <p>只给 {@code ChessboardSectionGeometry} 的预算降级用：一个区块里棋盘太多时，
-         * 几何量会超过原版顶点缓冲的容量上限（26.3 是硬崩）。按四边形数计最省事 ——
-         * 发之前就知道 {@code quads.size()}，不用改 {@code putQuad}。
-         */
-        int pieceQuads;
+        final java.util.Map<BlockState, List<Batch>> batches = new java.util.HashMap<>();
 
         public EmitContext(SectionRenderingContext ctx, BlockStateModelSet models,
                            BlockPos boardPos, float ox, float oy, float oz) {
@@ -563,28 +504,13 @@ public final class ChessboardPieceGeometry {
         ps.translate(-cx, 0, -cz);
 
         ec.lighter.reset(); // 必须：把 cache 注入 AO 计算器，否则 prepareQuad* 会 NPE
-        ec.parts.clear();
-        BlockStateModel model = ec.models.get(state);
-        model.collectParts(ec.region, ec.boardPos, state, RandomSource.create(MODEL_SEED), ec.parts);
-
         PoseStack.Pose pose = ps.last();
-        for (BlockStateModelPart part : ec.parts) {
-            for (Direction d : DIRECTIONS) {
-                List<BakedQuad> quads = part.getQuads(d);
-                if (quads.isEmpty()) continue;
-                ec.pieceQuads += quads.size(); // 预算降级用，见 EmitContext#pieceQuads
-                int lightCoords = ec.lighter.getLightCoords(state, ec.region, ec.boardPos.relative(d));
-                for (BakedQuad q : quads) {
-                    putQuad(ec.ctx.getOrCreateChunkBuffer(q.materialInfo().layer()),
-                            ec.region, ec.boardPos, state, ec.lighter, q, lightCoords, ec.qi, pose, skin, 0);
-                }
-            }
-            // 无方向（不参与面剔除）的四边形
-            List<BakedQuad> noDir = part.getQuads(null);
-            ec.pieceQuads += noDir.size();
-            for (BakedQuad q : noDir) {
+        for (Batch batch : batches(ec, state)) {
+            Direction d = batch.direction();
+            int light = d == null ? -1 : ec.lighter.getLightCoords(state, ec.region, ec.boardPos.relative(d));
+            for (BakedQuad q : batch.quads()) {
                 putQuad(ec.ctx.getOrCreateChunkBuffer(q.materialInfo().layer()),
-                        ec.region, ec.boardPos, state, ec.lighter, q, -1, ec.qi, pose, skin, 0);
+                        ec.region, ec.boardPos, state, ec.lighter, q, light, ec.qi, pose, skin, 0);
             }
         }
         ps.popPose();
@@ -613,7 +539,7 @@ public final class ChessboardPieceGeometry {
                     putQuad(vc, region, boardPos, state, lighter, q, lightCoords, qi, pose, skin, 0);
                 }
             }
-            for (BakedQuad q : part.getQuads(null)) {
+            for (BakedQuad q : pieceFaces(part)) {
                 putQuad(vc, region, boardPos, state, lighter, q, -1, qi, pose, skin, 0);
             }
         }
@@ -630,7 +556,7 @@ public final class ChessboardPieceGeometry {
                                 int lightCoords, QuadInstance qi, PoseStack.Pose pose,
                                 TextureAtlasSprite skin, int tint) {
         BakedQuad quad = skinQuad(q, skin);
-        if (ambientOcclusion(quad.materialInfo())) {
+        if (MATERIALS.ambientOcclusion(quad.materialInfo())) {
             lighter.prepareQuadAmbientOcclusion(region, state, boardPos, quad, qi);
         } else {
             lighter.prepareQuadFlat(region, state, boardPos, lightCoords, quad, qi);

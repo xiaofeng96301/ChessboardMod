@@ -7,17 +7,24 @@ import com.chessboard.api.BoardGameLogic;
  */
 public interface PlaceGameLogic extends BoardGameLogic {
 
-    /** 当前应下的棋子（黑/先手 或 白/后手） */
-    int nextStone();
+    int firstStone();
+    int secondStone();
 
-    /** 下完一步后切换下子方 */
-    void toggleSide();
+    /** 规则实例由多盘共享。只统计本盘双方的落子，灰色障碍不占轮次。 */
+    default int nextStone(int[] pieces) {
+        int first = firstStone(), second = secondStone();
+        int count = 0;
+        for (int piece : pieces) {
+            if (piece == first || piece == second) count++;
+        }
+        return (count & 1) == 0 ? first : second;
+    }
 
     @Override
     default ClickResult onClick(int[] pieces, int selRow, int selCol, int clickRow, int clickCol) {
-        if (pieces[idx(clickRow, clickCol)] != 0) return new ClickResult.None();
-        pieces[idx(clickRow, clickCol)] = nextStone();
-        toggleSide();
+        int cell = idx(clickRow, clickCol);
+        if (pieces[cell] != 0) return new ClickResult.None();
+        pieces[cell] = nextStone(pieces);
         return new ClickResult.Place(clickRow, clickCol);
     }
 }

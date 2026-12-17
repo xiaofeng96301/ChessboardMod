@@ -1,6 +1,6 @@
 package com.chessboard.game;
 
-import com.chessboard.SkinData;
+import com.chessboard.api.skin.SkinSlots;
 import com.chessboard.api.BoardGameLogic;
 
 import java.util.Arrays;
@@ -50,11 +50,11 @@ public class ChessLogic implements BoardGameLogic {
     // 不放这里是为了让规则类保持纯 Java，能脱离 Minecraft 跑 jshell 自测。
 
     @Override public int skinSlot(int piece) {
-        return side(piece) == 0 ? SkinData.SLOT_CHESS_WHITE : SkinData.SLOT_CHESS_BLACK;
+        return side(piece) == 0 ? SkinSlots.SLOT_CHESS_WHITE : SkinSlots.SLOT_CHESS_BLACK;
     }
 
     @Override public int[] skinSlots() {
-        return new int[]{SkinData.SLOT_BOARD, SkinData.SLOT_CHESS_WHITE, SkinData.SLOT_CHESS_BLACK};
+        return new int[]{SkinSlots.SLOT_BOARD, SkinSlots.SLOT_CHESS_WHITE, SkinSlots.SLOT_CHESS_BLACK};
     }
 
     @Override public float pieceScale() { return 0.6f; }

@@ -14,7 +14,7 @@
   * 棋盘 blockstate 只剩 `facing × frameless` = 8 条
   * 棋子 blockstate 变成无属性的单变体
   * 物品模型改用 `minecraft:select` + `block_state_property: "frameless"`（按语义选，不看 CMD 数值）
-  * 每个棋盘只剩 2 个切石配方（带框 / 无框），ingredient 一次列全所有可用的原木与木头
+  * 每个棋盘只剩 2 个切石配方（带框 / 无框），ingredient 共用 #chessboard:board_materials 物品标签
 
 .. warning::
 
@@ -48,6 +48,10 @@ BOARDS = {
 # ── 棋子：blockstate 名 → 模型名（不含命名空间）──
 # 全部是「无属性单变体」，模型就是原来 material=oak 那一档
 PIECES = {
+    "classic_xq": "classic_xq",
+    "classic_black": "classic_black",
+    "classic_white": "classic_white",
+    "classic_gray": "classic_gray",
     "chess_piece": "chinese_chesspiece",
     "chinese_piece_hidden": "chinese_chesspiece",
     "gomoku_piece_black": "gomoku_pieces_black",
@@ -165,6 +169,28 @@ def gen_piece_blockstates(check):
         write_json(ASSETS / f"blockstates/{piece}.json",
                    {"variants": {"": {"model": f"{MODID}:block/{model}"}}}, check)
     print(f"  棋子 blockstate {len(PIECES)} 个（单变体）")
+    gen_classic_models(check)
+
+
+def gen_classic_models(check):
+    # 经典棋身复用原始 piece_flat，文字单独叠加，不带新版阵营圈。
+    models = ASSETS / 'models/block'
+    for key, wood in [('xq', 'oak'), ('black', 'dark_oak'), ('white', 'pale_oak'), ('gray', 'acacia')]:
+        write_json(models / f'classic_{key}.json', {
+            'parent': 'chessboard:block/piece_flat',
+            'textures': {'1': f'minecraft:block/stripped_{wood}_log'}}, check)
+    write_json(models / 'classic_char_template.json', {
+        'textures': {'0': 'chessboard:block/piece_char/ma_red', 'particle': '#0'},
+        'elements': [{'from': [0.5,1,0.5], 'to':[4.5,1.05,4.5],
+                      'faces': {'up': {'uv':[0,0,16,16], 'texture':'#0'}}}]}, check)
+    variants = {}
+    for prop, variant in json.loads((ASSETS / 'blockstates/chinese_piece_char.json').read_text(encoding='utf-8'))['variants'].items():
+        name = variant['model'].split('/')[-1]
+        glyph = json.loads((models / (name+'.json')).read_text(encoding='utf-8'))['textures']['0']
+        write_json(models / f'classic_{name}.json', {'parent':'chessboard:block/classic_char_template',
+                   'textures':{'0':glyph}},check)
+        variants[prop] = {'model':f'chessboard:block/classic_{name}'}
+    write_json(ASSETS / 'blockstates/classic_char.json', {'variants':variants}, check)
 
 
 def gen_item_models(check):
@@ -205,17 +231,20 @@ def delete_legacy_recipes(check):
 
 
 def gen_recipes(check):
-    """每个棋盘 2 条：带框 / 无框；ingredient 一次列全所有木头与石头"""
+    """带框和无框共用一份物品标签；整合包可追加材料而无需覆盖配方。"""
     items = recipe_ingredients()
+    write_json(DATA / "tags/item/board_materials.json", {
+        "replace": False, "values": items,
+    }, check)
     for board in BOARDS:
         write_json(DATA / f"recipe/{board}.json", {
             "type": "minecraft:stonecutting",
-            "ingredient": items,
+            "ingredient": f"#{MODID}:board_materials",
             "result": {"id": f"{MODID}:{board}"},
         }, check)
         write_json(DATA / f"recipe/{board}_frameless.json", {
             "type": "minecraft:stonecutting",
-            "ingredient": items,
+            "ingredient": f"#{MODID}:board_materials",
             "result": {
                 "id": f"{MODID}:{board}",
                 "components": {
@@ -225,7 +254,7 @@ def gen_recipes(check):
                 },
             },
         }, check)
-    print(f"  切石配方 {len(BOARDS) * 2} 条（各 {len(items)} 项 ingredient）")
+    print(f"  切石配方 {len(BOARDS) * 2} 条（共用 {len(items)} 项原料标签）")
 
 
 def gen_lang(check):
@@ -285,6 +314,7 @@ def main():
         print("校验棋盘 / 棋子资源:")
         check_blockstate_properties()
         check_models_exist()
+        gen_recipes(True)
         print("  OK: blockstate 属性合法、被引用的模型都存在")
         return
 

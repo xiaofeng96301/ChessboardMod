@@ -121,44 +121,41 @@ public class ChessboardRenderer implements BlockEntityRenderer<ChessboardBlockEn
         int total = g.rows() * g.cols();
         if (s.pieces == null || s.pieces.length != total) s.pieces = new int[total];
         System.arraycopy(entity.pieces(), 0, s.pieces, 0, total);
-        s.selRow = entity.selRow();
-        s.selIdx = entity.selIdx();
-        s.selCol = entity.selCol();
+
         s.rows = g.rows();
         s.cols = g.cols();
         s.facing = entity.getBlockState().getValue(ChessboardBlock.FACING);
         s.logic = g;
-        if (s.skins == null || s.skins.length != SkinData.SLOT_COUNT)
-            s.skins = new String[SkinData.SLOT_COUNT];
-        System.arraycopy(entity.skins(), 0, s.skins, 0, SkinData.SLOT_COUNT);
-        // 各槽位的皮肤贴图（null = 没设）。每帧解析一次；按方块 ID 缓存，避免逐棋子重查
-        if (s.skinSprites == null || s.skinSprites.length != SkinData.SLOT_COUNT)
-            s.skinSprites = new TextureAtlasSprite[SkinData.SLOT_COUNT];
-        for (int i = 0; i < s.skins.length; i++) s.skinSprites[i] = skinSprite(s.skins[i]);
+        s.classicModel = entity.classicModel();
+        String[] ids = entity.skins();
+        if (s.skins == null || s.skins.length != ids.length || s.spriteOwner != this) {
+            s.spriteOwner = this;
+            s.skins = new String[ids.length];
+            s.skinSprites = new TextureAtlasSprite[ids.length];
+        }
+        for (int i = 0; i < ids.length; i++) {
+            if (java.util.Objects.equals(s.skins[i], ids[i])) continue;
+            s.skins[i] = ids[i];
+            s.skinSprites[i] = skinSprite(ids[i]);
+        }
 
-        long now = System.currentTimeMillis();
+        long now = System.nanoTime() / 1_000_000L;
         ChessboardAnimTracker.INSTANCE.ensureBaseline(entity); // 兜底：数据钩子漏掉时也能建立状态
         var a = ChessboardAnimTracker.INSTANCE.get(entity.getBlockPos());
         if (a == null) {
             // 状态尚未建立：全部按静止处理
-            s.lift = 0; s.unlift = 0;
-            s.moveT = 1f; s.flipT = 1f; s.winT = 1f;
-            s.unselRow = s.unselCol = -1;
-            s.fromRow = s.fromCol = s.toRow = s.toCol = -1;
-            s.movePiece = 0;
+            s.tracks = PieceTracks.EMPTY;
+            s.renderCells = s.winIndex = RenderCells.EMPTY;
+            s.flipT = s.winT = s.diceRollT = 1f;
             s.flipRow = s.flipCol = -1;
             s.winCells = null;
             return;
         }
 
-        float selT = Math.clamp((now - a.selMs) / (float) g.pieceLiftMs(), 0f, 1f);
-        s.lift = (s.selRow >= 0) ? g.pieceLift() * selT : 0;
-        s.unlift = g.pieceLift() * (1f - Math.clamp((now - a.unselMs) / (float) g.pieceLiftMs(), 0f, 1f));
-        s.moveT = Math.clamp((now - a.moveMs) / (float) g.pieceMoveMs(), 0f, 1f);
-        s.unselRow = a.unselRow; s.unselCol = a.unselCol;
-        s.fromRow = a.fromRow; s.fromCol = a.fromCol;
-        s.toRow = a.toRow; s.toCol = a.toCol;
-        s.movePiece = a.movePiece;
+        s.renderCells = a.renderCells;
+        s.winIndex = a.winIndex;
+        s.tracks = a.tracks.snapshot();
+        s.sampleMs = now;
         s.flipRow = a.flipRow; s.flipCol = a.flipCol;
         s.flipT = Math.clamp((now - a.flipMs) / (float) g.pieceFlipMs(), 0f, 1f);
         s.winCells = a.winCells;
@@ -177,90 +174,66 @@ public class ChessboardRenderer implements BlockEntityRenderer<ChessboardBlockEn
         if (s.tooFar) return;
         BlockAndTintGetter region = Minecraft.getInstance().level;
         if (region == null || models() == null) return;
+        if (s.renderCells.length == 0) return;
         float[] scratch = new float[2];
+        for (int cell : s.renderCells) {
+            int row = cell / s.cols, col = cell % s.cols;
+            int cellValue = s.pieces[cell];
+            if (cellValue == 0) continue;
+            boolean flipping = (s.flipRow == row && s.flipCol == col && s.flipT < 1f);
 
-        for (int row = 0; row < s.rows; row++) {
-            for (int col = 0; col < s.cols; col++) {
-                int cell = row * s.cols + col;
-                int cellValue = s.pieces[cell];
-                if (cellValue == 0) continue;
-                // 正在飞向这一格的那一颗由下方单独绘制（见循环里的挖掘）
-                int flying = (s.moveT < 1f && s.toRow == row && s.toCol == col) ? s.movePiece : 0;
-                // 静止棋子在区块几何里，这里只画动画中的那几格
-                if (!ChessboardAnimTracker.INSTANCE.isDynamic(s.blockPos, cell)) continue;
-
-                boolean flipping = (s.flipRow == row && s.flipCol == col && s.flipT < 1f);
-                boolean sel = (s.selRow == row && s.selCol == col);
-
-                // 胜利表演：默认「跳起 + 左右晃动」，国际象棋是「原地自转一圈」，
-                // 井字棋不在这里动（由下面那条黑线负责）。逐个错峰：
-                // 0~0.35 起跳 / 0.35~0.65 悬停歪动 / 0.65~1 回落
-                float winJump = 0, winTilt = 0, winSpin = 0;
-                if (s.winT < 1f && s.winCells != null) {
-                    int wi = -1;
-                    for (int i = 0; i < s.winCells.length; i++) {
-                        if (s.winCells[i] == cell) { wi = i; break; }
-                    }
-                    if (wi >= 0) {
-                        // 错峰步长按格子数均分：赢家全体棋子可能有十几颗，固定 0.07 的话
-                        // 后面那些算出来永远 ≤ 0，一次都不会动。
-                        // span 让「最后一颗」在动画结束的同一刻正好走到 1 —— 否则最后一颗
-                        // 还没落回地面，动画就结束了，看上去是「直接闪回去」（落下的动画没了）。
-                        float step = Math.min(0.07f, 1f / Math.max(1, s.winCells.length));
-                        float span = 1f + step * Math.max(0, s.winCells.length - 1);
-                        float tj = Math.clamp(s.winT * span - wi * step, 0f, 1f);
-                        if (s.logic.winStyle() == BoardGameLogic.WIN_SPIN) {
-                            winSpin = 360f * tj;                        // 原地自转一圈
-                        } else {
-                            // 边跳边晃：高度走一整段正弦（起 → 落），左右晃动贯穿全程并衰减。
-                            // tj*1.4 让起跳/落地比整段动画更快，落到地面后还剩一点时间在晃
-                            winJump = 0.02f * (float) Math.sin(Math.PI * Math.min(1f, tj * 1.4f));
-                            winTilt = 10f * (float) Math.sin(tj * Math.PI * 2f) * (1f - tj * 0.6f);
-                        }
+            // 胜利表演：默认「跳起 + 左右晃动」，国际象棋是「原地自转一圈」，
+            // 井字棋不在这里动（由下面那条黑线负责）。逐个错峰：
+            // 0~0.35 起跳 / 0.35~0.65 悬停歪动 / 0.65~1 回落
+            float winJump = 0, winTilt = 0, winSpin = 0;
+            if (s.winT < 1f && s.winCells != null) {
+            int wi = s.winIndex[cell];
+                if (wi >= 0) {
+                    // 错峰步长按格子数均分：赢家全体棋子可能有十几颗，固定 0.07 的话
+                    // 后面那些算出来永远 ≤ 0，一次都不会动。
+                    // span 让「最后一颗」在动画结束的同一刻正好走到 1 —— 否则最后一颗
+                    // 还没落回地面，动画就结束了，看上去是「直接闪回去」（落下的动画没了）。
+                    float step = Math.min(0.07f, 1f / Math.max(1, s.winCells.length));
+                    float span = 1f + step * Math.max(0, s.winCells.length - 1);
+                    float tj = Math.clamp(s.winT * span - wi * step, 0f, 1f);
+                    if (s.logic.winStyle() == BoardGameLogic.WIN_SPIN) {
+                        winSpin = 360f * tj;                        // 原地自转一圈
+                    } else {
+                        // 边跳边晃：高度走一整段正弦（起 → 落），左右晃动贯穿全程并衰减。
+                        // tj*1.4 让起跳/落地比整段动画更快，落到地面后还剩一点时间在晃
+                        winJump = 0.02f * (float) Math.sin(Math.PI * Math.min(1f, tj * 1.4f));
+                        winTilt = 10f * (float) Math.sin(tj * Math.PI * 2f) * (1f - tj * 0.6f);
                     }
                 }
+            }
 
-                ChessboardPieceGeometry.gridPos(s.logic, s.facing, row, col, scratch);
-                float flipDeg = flipping ? 180f * (1f - s.flipT) : 0;
-                // 整叠都要画：动画期这一格从烘焙几何里被剔除了，只画第 0 颗的话一选中整叠就剩一颗。
-                // 被选中的那一颗额外抬高一点，否则看不出轮换选的是哪一队。
-                for (int i = 0, count = s.logic.occupancy(cellValue); i < count; i++) {
-                    int piece = s.logic.pieceAt(cellValue, i);
-                    if (piece == 0) continue;
-                    // 挖掉飞行中的那一颗（它在落点展开里的「最后一次」出现 —— 新落的那颗排在
-                    // 自己阵营那一组的末尾）。整格跳过是错的：落点往往还叠着同队的其它棋子，
-                    // 整格一藏它们就跟着消失；这一颗不挖又会「静止 + 飞行」画两遍。
-                    if (piece == flying && s.logic.pieceAt(cellValue, i + 1) != piece) continue;
-                    // 翻面前半程显示背面（暗棋）模型
-                    // 翻面动画前半程显示哪颗棋子的模型，由棋类自己报（中国象棋=背面）
-                    int modelPiece = (flipping && s.flipT < 0.5f)
-                            ? s.logic.flippedModelPiece(piece)
-                            : piece;
-                    float lift = ChessboardPieceGeometry.stackLift(s.logic, i);
-                    if (sel && i == s.selIdx) lift += s.lift;
-                    if (!sel && s.unselRow == row && s.unselCol == col && s.unlift > 0) lift += s.unlift;
-                    renderPiece(ps, collector, s, region, scratch[0], scratch[1], lift + winJump,
-                            modelPiece, flipDeg, winTilt, winSpin);
+            ChessboardPieceGeometry.gridPos(s.logic, s.facing, row, col, scratch);
+            float flipDeg = flipping ? 180f * (1f - s.flipT) : 0;
+            // 整叠都要画：动画期这一格从烘焙几何里被剔除了，只画第 0 颗的话一选中整叠就剩一颗。
+            // 被选中的那一颗额外抬高一点，否则看不出轮换选的是哪一队。
+            for (int i = 0, count = s.logic.occupancy(cellValue); i < count; i++) {
+                int piece = s.logic.pieceAt(cellValue, i);
+                if (piece == 0) continue;
+
+                // 翻面前半程显示背面（暗棋）模型
+                // 翻面动画前半程显示哪颗棋子的模型，由棋类自己报（中国象棋=背面）
+                int modelPiece = (flipping && s.flipT < 0.5f)
+                        ? s.logic.flippedModelPiece(piece)
+                        : piece;
+                float x = scratch[0], z = scratch[1];
+                float lift = ChessboardPieceGeometry.stackLift(s.logic, i);
+                for (PieceTracks.Track t : s.tracks) {
+                    if (t.cell() != cell || t.index() != i || t.piece() != piece) continue;
+                    x = t.path().x(s.sampleMs);
+                    z = t.path().z(s.sampleMs);
+                    lift = t.path().y(s.sampleMs);
+                    break;
                 }
+                renderPiece(ps, collector, s, region, x, z, lift + winJump,
+                        modelPiece, flipDeg, winTilt, winSpin);
             }
         }
 
-        // 飞行中的棋子（起点已空或在下面等着，终点那一格已按颗挖掉它）
-        if (s.moveT < 1f && s.fromRow >= 0 && s.toRow >= 0) {
-            // 是哪一颗由 tracker 按「源格里少掉的那颗」判出来：堆叠里可能搬的是第 2 颗（蓝机），
-            // 不能再取落点的第 0 颗 —— 那会是叠得最低的另一队，飞错棋子
-            int p = s.movePiece;
-            if (p != 0) {
-                float[] from = new float[2];
-                float[] to = new float[2];
-                ChessboardPieceGeometry.gridPos(s.logic, s.facing, s.fromRow, s.fromCol, from);
-                ChessboardPieceGeometry.gridPos(s.logic, s.facing, s.toRow, s.toCol, to);
-                float wx = lerp(from[0], to[0], s.moveT);
-                float wz = lerp(from[1], to[1], s.moveT);
-                renderPiece(ps, collector, s, region, wx, wz, s.logic.pieceLift() * (1f - s.moveT),
-                        p, 0, 0, 0);
-            }
-        }
     }
 
     /** 绘制一颗棋子：圆片模型 + 其上的汉字/图标贴图（与棋子共用变换链，只是朝向按文字规则） */
@@ -277,10 +250,10 @@ public class ChessboardRenderer implements BlockEntityRenderer<ChessboardBlockEn
         float y = lift + hop;
 
         TextureAtlasSprite skin = skinFor(s, piece);
-        submitModel(ps, cc, s, region, ChessboardPieceGeometry.stateFor(s.logic, piece),
+        submitModel(ps, cc, s, region, ChessboardPieceGeometry.stateFor(s.logic, piece, s.classicModel),
                 wx, wz, y, piece, flipDeg, winTilt, winSpin, dice, false, skin);
 
-        BlockState charState = ChessboardPieceGeometry.charStateFor(s.logic, piece);
+        BlockState charState = ChessboardPieceGeometry.charStateFor(s.logic, piece, s.classicModel);
         if (charState != null) {
             // 汉字是本模组自己的贴图，皮肤不会覆盖它（skinQuad 会原样放过）
             submitModel(ps, cc, s, region, charState, wx, wz, y, piece, flipDeg, winTilt, winSpin, dice, true, skin);
@@ -378,20 +351,18 @@ public class ChessboardRenderer implements BlockEntityRenderer<ChessboardBlockEn
         ps.popPose();
     }
 
-    private static float lerp(float a, float b, float t) { return a + (b - a) * t; }
-
     public static class ChessboardRenderState extends BlockEntityRenderState {
         public int[] pieces;
-        public int selRow = -1, selCol = -1, selIdx = 0, rows, cols;
+        public int rows, cols;
         public Direction facing = Direction.SOUTH;
         public BoardGameLogic logic;
+        boolean classicModel;
         /** 各槽位皮肤（方块 ID，null = 未设） */
         public String[] skins;
-        public float lift, unlift, moveT = 1f;
-        public int unselRow = -1, unselCol = -1;
-        public int fromRow = -1, fromCol = -1, toRow = -1, toCol = -1;
-        /** 正在飞的那一颗棋子值（0 = 没有在飞）：落点上要把它从静止的那些里挖掉 */
-        public int movePiece;
+        PieceTracks.Track[] tracks = PieceTracks.EMPTY;
+        long sampleMs;
+        int[] renderCells = RenderCells.EMPTY, winIndex = RenderCells.EMPTY;
+        private ChessboardRenderer spriteOwner;
         public int flipRow = -1, flipCol = -1;
         public float flipT = 1f;
         public int[] winCells;

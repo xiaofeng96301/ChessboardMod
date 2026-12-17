@@ -122,14 +122,14 @@ public interface BoardGameLogic {
         FLAGGED,
     }
 
-    /** 界面「开局方式」下拉里的额外选项（「默认开局」由框架固定给出，不要在这里重复） */
-    default List<StartAction> startActions() { return List.of(); }
+    /** 菜单完整列表；两端及两种边框的顺序必须一致。变体棋盘可覆写，不额外补默认项。 */
+    default List<StartAction> startActions() { return List.of(new StartAction("默认开局", "reset")); }
 
     /**
      * 按开局方式重设棋盘。实现负责改写 {@code pieces}。
      *
      * <p>新增的悔棋增量通过 {@code historyPush} 逐条交回，每条格式与
-     * {@code ChessboardBlockEntity#pushDiff} 一致：{@code {变化格数, idx, 旧值, ...}}。
+     * {@code BoardHistory.record} 一致：{@code {变化格数, idx, 旧值, ...}}。
      * 一次开局推多条 = 悔棋时能逐颗回退（五子棋的随机开局就靠这个保持原有粒度）。
      *
      * <p>不认识 {@code mode} 时必须返回 {@link Start#UNSUPPORTED} 且<b>不得改动 pieces</b>，
@@ -212,15 +212,16 @@ public interface BoardGameLogic {
         String prefix = codePrefix();
         if (code == null || !code.startsWith(prefix)) return false;
         String data = code.substring(prefix.length());
+        if (data.length() % 3 != 0) return false;
         int[] parsed = new int[pieces.length];
         for (int i = 0; i + 3 <= data.length(); i += 3) {
             try {
                 int piece = Integer.parseInt(data.substring(i, i + 1), 16);
                 int row = Integer.parseInt(data.substring(i + 1, i + 2), 36);
                 int col = Integer.parseInt(data.substring(i + 2, i + 3), 36);
-                if (row >= 0 && row < rows() && col >= 0 && col < cols())
-                    parsed[row * cols() + col] = piece;
-            } catch (NumberFormatException ignored) {}
+                if (row >= rows() || col >= cols()) return false;
+                parsed[row * cols() + col] = piece;
+            } catch (NumberFormatException invalid) { return false; }
         }
         System.arraycopy(parsed, 0, pieces, 0, pieces.length);
         return true;
@@ -341,7 +342,7 @@ public interface BoardGameLogic {
         public boolean isEmpty() { return piece == 0; }
     }
 
-    /** 悔棋时还原下子方（默认空操作，落子类覆写） */
+    /** 悔棋后的兼容回调。内置落子规则直接从棋盘推导下一手。 */
     default void onUndo() {}
 
     /** 胜利时的表演样式：跳起晃动（默认） */
@@ -370,6 +371,9 @@ public interface BoardGameLogic {
      * 所以每块棋盘可以不一样。<b>新棋盘一律默认关</b>，要看得自己去界面里打开。
      */
     default boolean winToggleable() { return false; }
+
+    /** 是否提供独立的经典棋子模型；选择保存在每盘，不放在共享规则对象上。 */
+    default boolean supportsClassicModel() { return false; }
 
     /**
      * 移动类默认点击：空点选子，点同色换选，点空格或异色走子。

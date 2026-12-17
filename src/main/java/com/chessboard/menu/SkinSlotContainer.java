@@ -13,14 +13,25 @@ import net.minecraft.world.item.ItemStack;
  * <p>早先的版本会把「当前皮肤」也当成一个物品塞进槽位里显示，结果那个物品玩家并不拥有，
  * 只能做成取不出来的展示品 —— 体验上就是「我东西卡在里面了」。所以改成纯文字显示。
  *
- * <p>这里<b>不需要</b>记录「哪个槽被玩家动过」：{@link BoardSkinMenu#applyFromSlots()} 是按
- * 「槽里有没有方块」判断的，空槽一律跳过（这正是「拿出来不回归默认」的实现），
- * 所以没有「区分从没动过的空格子和刚被清空的格子」这种需求。
+ * <p>容器变化通过 setChanged 回调通知菜单；菜单只合并发生变化的非空槽。
  */
 public class SkinSlotContainer extends SimpleContainer {
 
+    private final Runnable onChanged;
+
     public SkinSlotContainer(int size) {
+        this(size, null);
+    }
+
+    SkinSlotContainer(int size, Runnable onChanged) {
         super(size);
+        this.onChanged = onChanged;
+    }
+
+    @Override
+    public void setChanged() {
+        super.setChanged();
+        if (onChanged != null) onChanged.run();
     }
 
     /**

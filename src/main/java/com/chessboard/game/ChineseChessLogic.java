@@ -1,6 +1,6 @@
 package com.chessboard.game;
 
-import com.chessboard.SkinData;
+import com.chessboard.api.skin.SkinSlots;
 import com.chessboard.api.BoardGameLogic;
 
 import java.util.ArrayList;
@@ -98,9 +98,9 @@ public class ChineseChessLogic implements BoardGameLogic {
     // 不放这里是为了让规则类保持纯 Java，能脱离 Minecraft 跑 jshell 自测。
 
     /** 红黑双方共用「象棋」一个槽，区分靠汉字颜色 */
-    @Override public int skinSlot(int piece) { return SkinData.SLOT_CHINESE; }
+    @Override public int skinSlot(int piece) { return SkinSlots.SLOT_CHINESE; }
 
-    @Override public int[] skinSlots() { return new int[]{SkinData.SLOT_BOARD, SkinData.SLOT_CHINESE}; }
+    @Override public int[] skinSlots() { return new int[]{SkinSlots.SLOT_BOARD, SkinSlots.SLOT_CHINESE}; }
 
     @Override
     public List<StartAction> startActions() {
@@ -264,6 +264,7 @@ public class ChineseChessLogic implements BoardGameLogic {
 
     /** 有胜利效果 → 界面上给一个开关（默认开，可关掉） */
     @Override public boolean winToggleable() { return true; }
+    @Override public boolean supportsClassicModel() { return true; }
 
     public static int pack(int side, int type) { return (side << 3) | type; }
     public static int type(int piece) { return piece & 7; }

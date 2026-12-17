@@ -1,6 +1,6 @@
 package com.chessboard.game;
 
-import com.chessboard.SkinData;
+import com.chessboard.api.skin.SkinSlots;
 import com.chessboard.api.BoardGameLogic;
 
 import java.util.ArrayList;
@@ -313,11 +313,11 @@ public class TaflLogic implements BoardGameLogic {
 
     /** 护王方（含国王）一个槽，捉王方一个槽 —— 三种尺寸共用 */
     @Override public int skinSlot(int piece) {
-        return piece == MUSCOVITE ? SkinData.SLOT_TABLUT_MUSCOVITE : SkinData.SLOT_TABLUT_SWEDE;
+        return piece == MUSCOVITE ? SkinSlots.SLOT_TABLUT_MUSCOVITE : SkinSlots.SLOT_TABLUT_SWEDE;
     }
 
     @Override public int[] skinSlots() {
-        return new int[]{SkinData.SLOT_BOARD, SkinData.SLOT_TABLUT_SWEDE, SkinData.SLOT_TABLUT_MUSCOVITE};
+        return new int[]{SkinSlots.SLOT_BOARD, SkinSlots.SLOT_TABLUT_SWEDE, SkinSlots.SLOT_TABLUT_MUSCOVITE};
     }
 
     // ── 开局方式（下拉）──

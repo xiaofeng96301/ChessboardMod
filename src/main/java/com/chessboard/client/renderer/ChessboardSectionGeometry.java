@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>几何是<b>静态</b>的：只有区块重建时才刷新。因此
  * <ul>
  *   <li>正在动画的棋子由 {@link ChessboardAnimTracker} 标记后从烘焙中排除，交给渲染器逐帧画；</li>
- *   <li>中国象棋的文字走字体图集，无法烘焙，始终由渲染器绘制；</li>
+ *   <li>棋身和字面共享整盘预算，一起绘制或一起跳过；</li>
  *   <li>动画结束、数据变化时由 tracker 触发区块重建。</li>
  * </ul>
  *
@@ -43,28 +43,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class ChessboardSectionGeometry {
 
-    /**
-     * 一个区块里最多为<b>棋子</b>发多少个四边形，超了就只画棋盘、不画棋子。
-     *
-     * <p>这是<b>防崩闸门</b>，不是性能优化。26.3 把区块顶点上传换成了
-     * {@code UberGpuBuffer} + {@code StagingBuffer}，而 {@code StagingBuffer.tryAppend} 里是
-     * {@code if (size > capacity) throw new IllegalArgumentException(...)} —— <b>硬崩，不降级</b>。
-     * 那个 staging buffer 固定 98 MiB（102,760,448），而且卡的是
-     * <b>「一个区块 × 一个渲染层」的单次追加</b>，不是整场累计。
-     *
-     * <p>数字是实地标定的：铺 2500 块满员国际象棋（50×50）时，被填满的区块里约 222 块棋盘
-     * × 4124 面 = 915k 四边形，发出了 112 MiB（117,497,856）→ <b>128 字节/四边形</b>
-     * （正好 32 字节/顶点，自洽）。98 MiB 上限 ≈ <b>803k 四边形</b>。
-     *
-     * <p>棋子模型已经整体降过面（见 tools/simplify_piece_models.py）：一块满员国际象棋
-     * 从 4124 面降到 <b>2738 面</b>，所以上面那种区块现在是 222 × 2738 = 608k 四边形（78 MB，
-     * 占上限的 76%）。这里给 650k 的额度、约 150k 留给原版地形和其它 mod。
-     *
-     * <p>只统计棋子：棋盘本体的模型才几十个面，永远画得起；爆量的从来是棋子
-     * （一块满员国际象棋 = 32 颗 × 上百个面）。
-     */
-    private static final int PIECE_QUAD_BUDGET = 650_000;
-
+    // 共用 SectionBudget，按 26.1.2 较小的上传缓冲预留空间。
     /** 降级告警只发一次，别每个区块刷屏 */
     private static final AtomicBoolean BUDGET_WARNED = new AtomicBoolean();
 
@@ -113,6 +92,13 @@ public final class ChessboardSectionGeometry {
             return; // 模型尚未初始化完成
         }
 
+        // 主线程按本次重建时的玩家位置排序，不能在网格线程读取玩家。
+        var player = Minecraft.getInstance().player;
+        if (player != null && boards.size() > 1) {
+            var focus = player.blockPosition();
+            boards.sort(java.util.Comparator.comparingDouble((ChessboardBlockEntity b) -> b.getBlockPos().distSqr(focus))
+                    .thenComparingLong(b -> b.getBlockPos().asLong()));
+        }
         List<BoardGeometrySnapshot> snaps = new ArrayList<>(boards.size());
         for (ChessboardBlockEntity board : boards) snaps.add(snapshot(board, origin, models));
 
@@ -127,6 +113,7 @@ public final class ChessboardSectionGeometry {
         BoardGameLogic g = board.gameLogic();
         int total = g.rows() * g.cols();
         int[] pieces = board.pieces().clone();
+        ChessboardAnimTracker.INSTANCE.ensureBaseline(board);
         boolean[] excluded = ChessboardAnimTracker.INSTANCE.exclusionSnapshot(board.getBlockPos(), total);
 
         // 主线程预构建方块状态：worker 线程不碰注册表
@@ -138,8 +125,8 @@ public final class ChessboardSectionGeometry {
             for (int i = 0, c = g.occupancy(cellValue); i < c; i++) {
                 int p = g.pieceAt(cellValue, i);
                 if (p == 0 || states.containsKey(p)) continue;
-                states.put(p, ChessboardPieceGeometry.stateFor(g, p));
-                BlockState cs = ChessboardPieceGeometry.charStateFor(g, p);
+                states.put(p, ChessboardPieceGeometry.stateFor(g, p, board.classicModel()));
+                BlockState cs = ChessboardPieceGeometry.charStateFor(g, p, board.classicModel());
                 if (cs != null) charStates.put(p, cs);
             }
         }
@@ -154,7 +141,7 @@ public final class ChessboardSectionGeometry {
     /** 主线程：把各槽位的皮肤方块 ID 解析成贴图（没设 / 解析不出来的槽留 null） */
     private static TextureAtlasSprite[] resolveSkinned(ChessboardBlockEntity board, BlockStateModelSet models) {
         String[] ids = board.skins();
-        TextureAtlasSprite[] sprites = new TextureAtlasSprite[SkinData.SLOT_COUNT];
+        TextureAtlasSprite[] sprites = new TextureAtlasSprite[ids.length];
         for (int i = 0; i < sprites.length; i++) {
             sprites[i] = ChessboardPieceGeometry.skinSprite(SkinData.stateOf(ids[i]), models);
         }
@@ -165,23 +152,34 @@ public final class ChessboardSectionGeometry {
     private static void emit(AddSectionGeometryEvent.SectionRenderingContext ctx, BlockPos sectionOrigin,
                              List<BoardGeometrySnapshot> snaps, BlockStateModelSet models) {
         float[] pos = new float[2];
-        // 预算按整个区块算（不是按棋盘）：上限卡的就是「一个区块」的顶点数据量
-        int pieceQuads = 0;
-        int degraded = 0;
-
+        var budget = new SectionBudget();
+        int skipped = 0, skippedSkins = 0;
+        // 所有棋盘皮肤优先。基础棋盘由原版绘制，不消耗本模组的额外预算。
+        for (var s : snaps) {
+            var skin = s.skinSprites()[SkinData.SLOT_BOARD];
+            if (skin != null && !ChessboardPieceGeometry.emitBoardSkin(context(ctx, models, s), s.boardState(), skin, budget)) {
+                skippedSkins++;
+            }
+        }
         for (BoardGeometrySnapshot s : snaps) {
             BoardGameLogic g = s.logic();
             int cols = g.cols();
             TextureAtlasSprite[] skins = s.skinSprites();
-            // 每块棋盘一个上下文：内含原版光照器（逐顶点光照 + 面朝向明暗）
-            var ec = new ChessboardPieceGeometry.EmitContext(ctx, models, s.boardPos(),
-                    s.offset().getX(), s.offset().getY(), s.offset().getZ());
-            // 棋盘本体先画，且不计入预算 —— 一个棋盘模型才几十个面，爆量的从来是棋子。
-            // 先画它还有个好处：预算用完时棋盘是完整的，缺的只是棋子。
-            ChessboardPieceGeometry.emitBoardSkin(ec, s.boardState(), skins[SkinData.SLOT_BOARD]);
-            if (pieceQuads >= PIECE_QUAD_BUDGET) {
-                degraded++;
-                continue; // 见 PIECE_QUAD_BUDGET：宁可这块棋盘空着，也不能让区块顶点超上限崩游戏
+            var ec = context(ctx, models, s);
+            long cost = 0;
+            for (int cell = 0; cell < s.pieces().length; cell++) {
+                int value = s.pieces()[cell];
+                if (value == 0 || s.excluded()[cell]) continue;
+                for (int i = 0, n = g.occupancy(value); i < n; i++) {
+                    int piece = g.pieceAt(value, i);
+                    if (piece == 0 || s.states().get(piece) == null) continue;
+                    cost += ChessboardPieceGeometry.pieceCost(ec, s.states().get(piece));
+                    cost += ChessboardPieceGeometry.pieceCost(ec, s.charStates().get(piece));
+                }
+            }
+            if (!budget.reserve(cost)) {
+                skipped++;
+                continue;
             }
             for (int row = 0; row < g.rows(); row++) {
                 for (int col = 0; col < cols; col++) {
@@ -197,7 +195,7 @@ public final class ChessboardSectionGeometry {
                         if (state == null) continue;
                         // 每方各自一个皮肤槽，所以同一块棋盘上不同阵营的棋子贴图可以不一样
                         int slot = SkinData.slotFor(g, piece);
-                        TextureAtlasSprite skin = slot >= 0 ? skins[slot] : null;
+                        TextureAtlasSprite skin = slot >= 0 && slot < skins.length ? skins[slot] : null;
                         float lift = ChessboardPieceGeometry.stackLift(g, i);
                         ChessboardPieceGeometry.emitPiece(ec, state, pos[0], pos[1], lift, g, s.facing(), piece, false, skin);
                         // 汉字：贴在棋子圆片上的第二层（本模组贴图，皮肤不会覆盖它）
@@ -208,15 +206,18 @@ public final class ChessboardSectionGeometry {
                     }
                 }
             }
-            pieceQuads += ec.pieceQuads;
+
         }
 
-        if (degraded > 0 && BUDGET_WARNED.compareAndSet(false, true)) {
-            // 只报一次：这是「玩家造得太大」的提示，不是每帧错误，刷屏没意义
-            ChessboardMod.LOGGER.warn(
-                    "区块 {} 里的棋盘太多，几何量会超过原版顶点缓冲上限；已降级为只画棋盘、不画棋子（本次跳过 {} 块）。"
-                            + "要恢复显示请把棋盘铺稀一些。",
-                    sectionOrigin, degraded);
+        if ((skipped > 0 || skippedSkins > 0) && BUDGET_WARNED.compareAndSet(false, true)) {
+            ChessboardMod.LOGGER.warn("区块段 {} 超过 {} 面预算，跳过 {} 盘静态棋子、{} 盘附加皮肤，棋局数据不受影响。",
+                    sectionOrigin, SectionBudget.LIMIT, skipped, skippedSkins);
         }
+    }
+
+    private static ChessboardPieceGeometry.EmitContext context(AddSectionGeometryEvent.SectionRenderingContext ctx,
+                                                                BlockStateModelSet models, BoardGeometrySnapshot s) {
+        return new ChessboardPieceGeometry.EmitContext(ctx, models, s.boardPos(),
+                s.offset().getX(), s.offset().getY(), s.offset().getZ());
     }
 }

@@ -1,6 +1,7 @@
 {
   "parent": "chessboard:block/piece_char_template",
   "textures": {
-    "0": "chessboard:block/piece_char/bing_red"
+    "0": "chessboard:block/piece_char/bing_red",
+    "ring": "chessboard:block/piece_char/rim_red"
   }
 }

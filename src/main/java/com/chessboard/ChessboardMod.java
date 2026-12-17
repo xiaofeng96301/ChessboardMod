@@ -5,7 +5,8 @@ import com.chessboard.block.ChessboardBlock;
 import com.chessboard.block.FlightDiceBlock;
 import com.chessboard.block.FlightPieceBlock;
 import com.chessboard.blockentity.ChessboardBlockEntity;
-import com.chessboard.api.BoardGameLogic;
+import com.chessboard.api.registry.BoardDefinition;
+import com.chessboard.registry.BoardRegistry;
 import com.chessboard.game.ChessLogic;
 import com.chessboard.game.ChineseChessLogic;
 import com.chessboard.game.FlightChessLogic;
@@ -14,6 +15,8 @@ import com.chessboard.game.GomokuLogic;
 import com.chessboard.game.TicTacToeLogic;
 import com.chessboard.menu.BoardSkinMenu;
 import com.chessboard.network.OpenBoardScreenPayload;
+import com.chessboard.network.ImportBoardPayload;
+import net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.logging.LogUtils;
 import com.mojang.brigadier.arguments.StringArgumentType;
@@ -33,7 +36,6 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.BlockItemStateProperties;
 import net.minecraft.world.level.ItemLike;
 import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.SoundType;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.material.MapColor;
 import net.minecraft.world.phys.Vec3;
@@ -54,8 +56,6 @@ import net.neoforged.neoforge.registries.DeferredItem;
 import net.neoforged.neoforge.registries.DeferredRegister;
 import org.slf4j.Logger;
 
-import java.util.Set;
-import java.util.function.Consumer;
 import java.util.function.Function;
 
 
@@ -82,11 +82,15 @@ public class ChessboardMod {
 
     // ── 注册模板 ──
 
-    /** 棋盘方块：木材质薄板，硬度 2，无碰撞遮挡 */
-    private static DeferredBlock<ChessboardBlock> registerBoard(String name, BoardGameLogic logic, BoardGameLogic framelessLogic) {
-        return BLOCKS.registerBlock(name,
-                p -> new ChessboardBlock(p, logic, framelessLogic),
-                p -> p.mapColor(MapColor.WOOD).strength(2f, 3f).sound(SoundType.WOOD).noOcclusion());
+    private static final BoardRegistry BOARDS = new BoardRegistry();
+
+    /**
+     * 扩展入口：在附属模组构造时传入自己的 Blocks / Items；由附属模组绑定总线。
+     * 自动登记棋盘物品、共用实体类型及带框/无框创造栏变体。不要在注册事件完成前调用 holder.get()。
+     */
+    public static BoardRegistry.Entry registerBoard(DeferredRegister.Blocks blocks, DeferredRegister.Items items,
+                                                     BoardDefinition definition) {
+        return BOARDS.register(blocks, items, definition);
     }
 
     /** 棋子模型方块：纯渲染用，无碰撞遮挡。外观由动态皮肤决定，所以就是个普通 Block */
@@ -94,25 +98,46 @@ public class ChessboardMod {
         return BLOCKS.registerBlock(name, Block::new, p -> p.mapColor(MapColor.WOOD).noOcclusion());
     }
 
-    // ── 棋盘注册 ──
+    // 按旧创造栏顺序登记。下方具名方块和物品字段仅作兼容别名，不再独立注册。
+    private static final BoardRegistry.Entry CHINESE_CHESSBOARD_ENTRY = registerBoard(BLOCKS, ITEMS,
+            new BoardDefinition("chinese_chessboard", ChineseChessLogic.INSTANCE, new ChineseChessLogic(1.115f, 13.77f)));
+    static final DeferredBlock<ChessboardBlock> CHINESE_CHESSBOARD = CHINESE_CHESSBOARD_ENTRY.block();
+    static final DeferredItem<BlockItem> CHINESE_CHESSBOARD_ITEM = CHINESE_CHESSBOARD_ENTRY.item();
 
-    static final DeferredBlock<ChessboardBlock> CHINESE_CHESSBOARD = registerBoard(
-            "chinese_chessboard", ChineseChessLogic.INSTANCE, new ChineseChessLogic(1.115f, 13.77f));
-    static final DeferredBlock<ChessboardBlock> GOMOKU_BOARD = registerBoard(
-            "gomoku_board", GomokuLogic.INSTANCE, new GomokuLogic(1.115f, 13.77f));
-    static final DeferredBlock<ChessboardBlock> TICTACTOE_BOARD = registerBoard(
-            "tictactoe_board", TicTacToeLogic.INSTANCE, new TicTacToeLogic(3.28f, 9.34f));
-    static final DeferredBlock<ChessboardBlock> CHESS_BOARD = registerBoard(
-            "chess_board", ChessLogic.INSTANCE, new ChessLogic(2.0f, 12.0f));
-    static final DeferredBlock<ChessboardBlock> FLIGHT_CHESS_BOARD = registerBoard(
-            "flight_chess_board", FlightChessLogic.INSTANCE, new FlightChessLogic(1.115f, 13.77f));
-    // 板棋家族：7×7（爱尔兰/苏格兰）、9×9（萨米）、11×11（挪威）
-    static final DeferredBlock<ChessboardBlock> TAFL_7_BOARD = registerBoard(
-            "tafl_7_board", TaflLogic.SMALL, TaflLogic.SMALL.frameless());
-    static final DeferredBlock<ChessboardBlock> TABLUT_BOARD = registerBoard(
-            "tablut_board", TaflLogic.NINE, TaflLogic.NINE.frameless());
-    static final DeferredBlock<ChessboardBlock> TAFL_11_BOARD = registerBoard(
-            "tafl_11_board", TaflLogic.LARGE, TaflLogic.LARGE.frameless());
+    private static final BoardRegistry.Entry CHESS_BOARD_ENTRY = registerBoard(BLOCKS, ITEMS,
+            new BoardDefinition("chess_board", ChessLogic.INSTANCE, new ChessLogic(2.0f, 12.0f)));
+    static final DeferredBlock<ChessboardBlock> CHESS_BOARD = CHESS_BOARD_ENTRY.block();
+    static final DeferredItem<BlockItem> CHESS_BOARD_ITEM = CHESS_BOARD_ENTRY.item();
+
+    private static final BoardRegistry.Entry GOMOKU_BOARD_ENTRY = registerBoard(BLOCKS, ITEMS,
+            new BoardDefinition("gomoku_board", GomokuLogic.INSTANCE, new GomokuLogic(1.115f, 13.77f)));
+    static final DeferredBlock<ChessboardBlock> GOMOKU_BOARD = GOMOKU_BOARD_ENTRY.block();
+    static final DeferredItem<BlockItem> GOMOKU_BOARD_ITEM = GOMOKU_BOARD_ENTRY.item();
+
+    private static final BoardRegistry.Entry TICTACTOE_BOARD_ENTRY = registerBoard(BLOCKS, ITEMS,
+            new BoardDefinition("tictactoe_board", TicTacToeLogic.INSTANCE, new TicTacToeLogic(3.28f, 9.34f)));
+    static final DeferredBlock<ChessboardBlock> TICTACTOE_BOARD = TICTACTOE_BOARD_ENTRY.block();
+    static final DeferredItem<BlockItem> TICTACTOE_BOARD_ITEM = TICTACTOE_BOARD_ENTRY.item();
+
+    private static final BoardRegistry.Entry FLIGHT_CHESS_BOARD_ENTRY = registerBoard(BLOCKS, ITEMS,
+            new BoardDefinition("flight_chess_board", FlightChessLogic.INSTANCE, new FlightChessLogic(1.115f, 13.77f)));
+    static final DeferredBlock<ChessboardBlock> FLIGHT_CHESS_BOARD = FLIGHT_CHESS_BOARD_ENTRY.block();
+    static final DeferredItem<BlockItem> FLIGHT_CHESS_BOARD_ITEM = FLIGHT_CHESS_BOARD_ENTRY.item();
+
+    private static final BoardRegistry.Entry TAFL_7_BOARD_ENTRY = registerBoard(BLOCKS, ITEMS,
+            new BoardDefinition("tafl_7_board", TaflLogic.SMALL, TaflLogic.SMALL.frameless()));
+    static final DeferredBlock<ChessboardBlock> TAFL_7_BOARD = TAFL_7_BOARD_ENTRY.block();
+    static final DeferredItem<BlockItem> TAFL_7_BOARD_ITEM = TAFL_7_BOARD_ENTRY.item();
+
+    private static final BoardRegistry.Entry TABLUT_BOARD_ENTRY = registerBoard(BLOCKS, ITEMS,
+            new BoardDefinition("tablut_board", TaflLogic.NINE, TaflLogic.NINE.frameless()));
+    static final DeferredBlock<ChessboardBlock> TABLUT_BOARD = TABLUT_BOARD_ENTRY.block();
+    static final DeferredItem<BlockItem> TABLUT_BOARD_ITEM = TABLUT_BOARD_ENTRY.item();
+
+    private static final BoardRegistry.Entry TAFL_11_BOARD_ENTRY = registerBoard(BLOCKS, ITEMS,
+            new BoardDefinition("tafl_11_board", TaflLogic.LARGE, TaflLogic.LARGE.frameless()));
+    static final DeferredBlock<ChessboardBlock> TAFL_11_BOARD = TAFL_11_BOARD_ENTRY.block();
+    static final DeferredItem<BlockItem> TAFL_11_BOARD_ITEM = TAFL_11_BOARD_ENTRY.item();
 
     /** 棋子汉字模型方块（纯渲染用，带汉字属性） */
     public static final DeferredBlock<ChessCharBlock> CHINESE_PIECE_CHAR = BLOCKS.registerBlock(
@@ -131,6 +156,12 @@ public class ChessboardMod {
 
     // 棋子模型方块（带材质属性）
     public static final DeferredBlock<Block> CHESS_PIECE_MODEL = registerPiece("chess_piece");
+    public static final DeferredBlock<Block> CLASSIC_XQ = registerPiece("classic_xq");
+    public static final DeferredBlock<Block> CLASSIC_BLACK = registerPiece("classic_black");
+    public static final DeferredBlock<Block> CLASSIC_WHITE = registerPiece("classic_white");
+    public static final DeferredBlock<Block> CLASSIC_GRAY = registerPiece("classic_gray");
+    public static final DeferredBlock<ChessCharBlock> CLASSIC_CHAR = BLOCKS.registerBlock(
+            "classic_char", ChessCharBlock::new, p -> p.mapColor(MapColor.WOOD).noOcclusion());
     public static final DeferredBlock<Block> CHINESE_PIECE_HIDDEN = registerPiece("chinese_piece_hidden");
     public static final DeferredBlock<Block> GOMOKU_PIECE_BLACK = registerPiece("gomoku_piece_black");
     public static final DeferredBlock<Block> GOMOKU_PIECE_WHITE = registerPiece("gomoku_piece_white");
@@ -161,22 +192,10 @@ public class ChessboardMod {
     public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<ChessboardBlockEntity>> CHESSBOARD_BE =
             BLOCK_ENTITIES.register("board_game", () -> {
                 var t = new BlockEntityType<>(ChessboardBlockEntity::new,
-                        Set.of(CHINESE_CHESSBOARD.get(), GOMOKU_BOARD.get(), TICTACTOE_BOARD.get(),
-                                CHESS_BOARD.get(), FLIGHT_CHESS_BOARD.get(),
-                                TAFL_7_BOARD.get(), TABLUT_BOARD.get(), TAFL_11_BOARD.get()), true);
+                        BOARDS.freezeBlocks(), true);
                 ChessboardBlockEntity.TYPE = t;
                 return t;
             });
-
-    // 创造标签页
-    static final DeferredItem<BlockItem> CHINESE_CHESSBOARD_ITEM = ITEMS.registerSimpleBlockItem(CHINESE_CHESSBOARD);
-    static final DeferredItem<BlockItem> GOMOKU_BOARD_ITEM = ITEMS.registerSimpleBlockItem(GOMOKU_BOARD);
-    static final DeferredItem<BlockItem> TICTACTOE_BOARD_ITEM = ITEMS.registerSimpleBlockItem(TICTACTOE_BOARD);
-    static final DeferredItem<BlockItem> CHESS_BOARD_ITEM = ITEMS.registerSimpleBlockItem(CHESS_BOARD);
-    static final DeferredItem<BlockItem> FLIGHT_CHESS_BOARD_ITEM = ITEMS.registerSimpleBlockItem(FLIGHT_CHESS_BOARD);
-    static final DeferredItem<BlockItem> TABLUT_BOARD_ITEM = ITEMS.registerSimpleBlockItem(TABLUT_BOARD);
-    static final DeferredItem<BlockItem> TAFL_7_BOARD_ITEM = ITEMS.registerSimpleBlockItem(TAFL_7_BOARD);
-    static final DeferredItem<BlockItem> TAFL_11_BOARD_ITEM = ITEMS.registerSimpleBlockItem(TAFL_11_BOARD);
 
     /**
      * 构造棋盘物品（放置/掉落/创造标签页共用）。
@@ -192,9 +211,9 @@ public class ChessboardMod {
         stack.set(DataComponents.BLOCK_STATE,
                 BlockItemStateProperties.EMPTY.with(ChessboardBlock.FRAMELESS, frameless));
         if (frameless) {
+            var id = itemObj.builtInRegistryHolder().key().identifier();
             stack.set(DataComponents.CUSTOM_NAME, Component.translatable(
-                    "item.chessboard.variant."
-                            + itemObj.builtInRegistryHolder().key().identifier().getPath() + "_frameless"));
+                    "item." + id.getNamespace() + ".variant." + id.getPath() + "_frameless"));
         }
         return stack;
     }
@@ -210,14 +229,7 @@ public class ChessboardMod {
                     .title(Component.translatable("itemGroup.chessboard"))
                     .icon(() -> CHINESE_CHESSBOARD_ITEM.get().getDefaultInstance())
                     .displayItems((params, output) -> {
-                        addBoardVariants(output, CHINESE_CHESSBOARD_ITEM);
-                        addBoardVariants(output, CHESS_BOARD_ITEM);
-                        addBoardVariants(output, GOMOKU_BOARD_ITEM);
-                        addBoardVariants(output, TICTACTOE_BOARD_ITEM);
-                        addBoardVariants(output, FLIGHT_CHESS_BOARD_ITEM);
-                        addBoardVariants(output, TAFL_7_BOARD_ITEM);
-                        addBoardVariants(output, TABLUT_BOARD_ITEM);
-                        addBoardVariants(output, TAFL_11_BOARD_ITEM);
+                        for (var entry : BOARDS.entries()) addBoardVariants(output, entry.item());
                     })
                     .build());
 
@@ -230,11 +242,25 @@ public class ChessboardMod {
         NeoForge.EVENT_BUS.register(this);
         modContainer.registerConfig(ModConfig.Type.CLIENT, Config.CLIENT_SPEC);
         modEventBus.addListener(ChessboardMod::registerPayloads);
+        modEventBus.addListener((FMLCommonSetupEvent event) -> event.enqueueWork(SkinData::freezeSlots));
     }
 
     /** 网络载荷注册：客户端请求打开棋盘皮肤界面 */
+    private static final String NETWORK_VERSION = "1";
+
+    private static void importBoard(Player player, ImportBoardPayload payload) {
+        if (!(player instanceof ServerPlayer sp) || !(sp.containerMenu instanceof BoardSkinMenu menu)
+                || menu.containerId != payload.menuId() || !menu.stillValid(sp)) return;
+        if (sp.level().getBlockEntity(menu.boardPos()) instanceof ChessboardBlockEntity board) {
+            boolean ok = !payload.code().isBlank() && board.importCode(payload.code().trim());
+            sp.sendSystemMessage(Component.literal(ok ? "已导入棋局" : "棋局码无效或棋类不匹配"));
+        }
+    }
+
     private static void registerPayloads(RegisterPayloadHandlersEvent event) {
-        var registrar = event.registrar("1").optional();
+        var registrar = event.registrar(NETWORK_VERSION).optional();
+        registrar.playToServer(ImportBoardPayload.TYPE, ImportBoardPayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() -> importBoard(context.player(), payload)));
         registrar.playToServer(OpenBoardScreenPayload.TYPE, OpenBoardScreenPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() -> openBoardScreen(context.player(), payload.pos())));
     }
@@ -260,7 +286,15 @@ public class ChessboardMod {
                 });
     }
 
-    /** 定位棋盘方块实体、执行操作并反馈的命令模板；failMsg 为 null 时失败不提示 */
+    private static ChessboardBlockEntity commandBoard(com.mojang.brigadier.context.CommandContext<CommandSourceStack> ctx) {
+        BlockPos pos = new BlockPos(IntegerArgumentType.getInteger(ctx, "x"),
+                IntegerArgumentType.getInteger(ctx, "y"), IntegerArgumentType.getInteger(ctx, "z"));
+        if (ctx.getSource().getLevel().getBlockEntity(pos) instanceof ChessboardBlockEntity board) return board;
+        ctx.getSource().sendFailure(Component.literal("此处没有棋盘"));
+        return null;
+    }
+
+    /** 操作失败既给玩家反馈，也向命令方块返回 0。 */
     private static ArgumentBuilder<CommandSourceStack, ?> boardCommand(String name, String successMsg, String failMsg,
             Function<ChessboardBlockEntity, Boolean> action) {
         return Commands.literal(name)
@@ -268,27 +302,19 @@ public class ChessboardMod {
                         .then(Commands.argument("y", IntegerArgumentType.integer())
                                 .then(Commands.argument("z", IntegerArgumentType.integer())
                                         .executes(ctx -> {
-                                            BlockPos pos = new BlockPos(
-                                                    IntegerArgumentType.getInteger(ctx, "x"),
-                                                    IntegerArgumentType.getInteger(ctx, "y"),
-                                                    IntegerArgumentType.getInteger(ctx, "z"));
-                                            var be = ctx.getSource().getLevel().getBlockEntity(pos);
-                                            if (be instanceof ChessboardBlockEntity board && action.apply(board)) {
-                                                ctx.getSource().sendSuccess(() -> Component.literal(successMsg), true);
-                                            } else if (failMsg != null) {
+                                            var board = commandBoard(ctx);
+                                            if (board == null) return 0;
+                                            if (!action.apply(board)) {
                                                 ctx.getSource().sendFailure(Component.literal(failMsg));
+                                                return 0;
                                             }
+                                            ctx.getSource().sendSuccess(() -> Component.literal(successMsg), true);
                                             return 1;
                                         }))));
     }
 
-    /** 无返回值的命令模板 */
-    private static ArgumentBuilder<CommandSourceStack, ?> boardCommand(String name, String successMsg,
-            Consumer<ChessboardBlockEntity> action) {
-        return boardCommand(name, successMsg, null, board -> {
-            action.accept(board);
-            return true;
-        });
+    private static ArgumentBuilder<CommandSourceStack, ?> startCommand(String mode, String successMsg) {
+        return boardCommand(mode, successMsg, "这块棋盘不支持这种开局", board -> board.start(mode));
     }
 
     @SubscribeEvent
@@ -302,53 +328,43 @@ public class ChessboardMod {
                                                         .then(Commands.argument("row", IntegerArgumentType.integer())
                                                                 .then(Commands.argument("col", IntegerArgumentType.integer())
                                                                         .executes(ctx -> {
-                                                                            BlockPos pos = new BlockPos(
-                                                                                    IntegerArgumentType.getInteger(ctx, "x"),
-                                                                                    IntegerArgumentType.getInteger(ctx, "y"),
-                                                                                    IntegerArgumentType.getInteger(ctx, "z"));
+                                                                            var board = commandBoard(ctx);
+                                                                            if (board == null) return 0;
                                                                             int row = IntegerArgumentType.getInteger(ctx, "row");
                                                                             int col = IntegerArgumentType.getInteger(ctx, "col");
-                                                                            var be = ctx.getSource().getLevel().getBlockEntity(pos);
-                                                                            if (be instanceof ChessboardBlockEntity board) {
-                                                                                board.handleClick(row, col);
+                                                                            var game = board.gameLogic();
+                                                                            if (row < 0 || row >= game.rows() || col < 0 || col >= game.cols()) {
+                                                                                ctx.getSource().sendFailure(Component.literal("坐标超出棋盘范围"));
+                                                                                return 0;
                                                                             }
-                                                                            return 1;
+                                                                            int previous = board.motionSeq();
+                                                                            board.handleClick(row, col);
+                                                                            return board.motionSeq() != previous ? 1 : 0;
                                                                         })))))))
                         .then(boardCommand("undo", "已悔棋", "没有可以悔棋的步骤", ChessboardBlockEntity::undoMove))
-                        .then(boardCommand("darkstart", "已暗棋开局", ChessboardBlockEntity::darkStart))
-                        .then(boardCommand("fulldarkstart", "已全暗棋开局", ChessboardBlockEntity::fullDarkStart))
-                        .then(boardCommand("randomstart", "已随机开局", ChessboardBlockEntity::randomStart))
-                        .then(boardCommand("peacefulstart", "已和平开局", ChessboardBlockEntity::peacefulStart))
-                        .then(boardCommand("reset", "棋盘已重置", ChessboardBlockEntity::resetBoard))
+                        .then(startCommand("darkstart", "已暗棋开局"))
+                        .then(startCommand("fulldarkstart", "已全暗棋开局"))
+                        .then(startCommand("randomstart", "已随机开局"))
+                        .then(startCommand("peacefulstart", "已和平开局"))
+                        .then(startCommand("reset", "棋盘已重置"))
                         // 板棋家族的「开局方式」：下拉里选变体 → 发同名命令 → start(mode)
-                        .then(boardCommand("tablut", "已按萨米板棋开局", "这块棋盘不是板棋",
-                                be -> be.start("tablut")))
-                        .then(boardCommand("brandubh", "已按爱尔兰板棋开局", "这块棋盘不支持这种开局",
-                                be -> be.start("brandubh")))
-                        .then(boardCommand("ardri", "已按苏格兰板棋开局", "这块棋盘不支持这种开局",
-                                be -> be.start("ardri")))
-                        .then(boardCommand("hnefatafl", "已按挪威板棋开局", "这块棋盘不支持这种开局",
-                                be -> be.start("hnefatafl")))
+                        .then(startCommand("tablut", "已按萨米板棋开局"))
+                        .then(startCommand("brandubh", "已按爱尔兰板棋开局"))
+                        .then(startCommand("ardri", "已按苏格兰板棋开局"))
+                        .then(startCommand("hnefatafl", "已按挪威板棋开局"))
                         .then(Commands.literal("import")
                                 .then(Commands.argument("x", IntegerArgumentType.integer())
                                         .then(Commands.argument("y", IntegerArgumentType.integer())
                                                 .then(Commands.argument("z", IntegerArgumentType.integer())
                                                         .then(Commands.argument("code", StringArgumentType.greedyString())
                                                                 .executes(ctx -> {
-                                                                    BlockPos pos = new BlockPos(
-                                                                            IntegerArgumentType.getInteger(ctx, "x"),
-                                                                            IntegerArgumentType.getInteger(ctx, "y"),
-                                                                            IntegerArgumentType.getInteger(ctx, "z"));
-                                                                    String code = StringArgumentType.getString(ctx, "code");
-                                                                    var be = ctx.getSource().getLevel().getBlockEntity(pos);
-                                                                    if (be instanceof ChessboardBlockEntity board) {
-                                                                        if (board.importCode(code)) {
-                                                                            ctx.getSource().sendSuccess(() -> Component.literal("已导入"), true);
-                                                                        } else {
-                                                                            // 解析失败不算导入成功：棋盘保持原样，别再报「已导入」骗人
-                                                                            ctx.getSource().sendFailure(Component.literal("代码格式不对，棋盘未改动"));
-                                                                        }
+                                                                    var board = commandBoard(ctx);
+                                                                    if (board == null) return 0;
+                                                                    if (!board.importCode(StringArgumentType.getString(ctx, "code"))) {
+                                                                        ctx.getSource().sendFailure(Component.literal("代码格式不对，棋盘未改动"));
+                                                                        return 0;
                                                                     }
+                                                                    ctx.getSource().sendSuccess(() -> Component.literal("已导入"), true);
                                                                     return 1;
                                                                 }))))))
         );

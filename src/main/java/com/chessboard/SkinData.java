@@ -1,10 +1,7 @@
 package com.chessboard;
 
 import com.chessboard.api.BoardGameLogic;
-import com.chessboard.game.ChessLogic;
-import com.chessboard.game.ChineseChessLogic;
-import com.chessboard.game.FlightChessLogic;
-import com.chessboard.game.GomokuLogic;
+import com.chessboard.api.skin.SkinSlots;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.item.BlockItem;
@@ -30,24 +27,34 @@ public final class SkinData {
     // 1..6 对应旧 MaterialData 的 0..5 顺移一位，这个顺序让老 matN 的迁移就是 +1
 
     /** 棋盘本体（边框 / 底板）—— 与框架接口同源，防止两边漂移 */
-    public static final int SLOT_BOARD = BoardGameLogic.BOARD_SLOT;
+    public static final int SLOT_BOARD = SkinSlots.SLOT_BOARD;
     /** 中国象棋（红黑双方共用一个槽，区分靠汉字颜色） */
-    public static final int SLOT_CHINESE = 1;
-    public static final int SLOT_CHESS_WHITE = 2;
-    public static final int SLOT_CHESS_BLACK = 3;
-    public static final int SLOT_GOMOKU_BLACK = 4;
-    public static final int SLOT_GOMOKU_WHITE = 5;
+    public static final int SLOT_CHINESE = SkinSlots.SLOT_CHINESE;
+    public static final int SLOT_CHESS_WHITE = SkinSlots.SLOT_CHESS_WHITE;
+    public static final int SLOT_CHESS_BLACK = SkinSlots.SLOT_CHESS_BLACK;
+    public static final int SLOT_GOMOKU_BLACK = SkinSlots.SLOT_GOMOKU_BLACK;
+    public static final int SLOT_GOMOKU_WHITE = SkinSlots.SLOT_GOMOKU_WHITE;
     /** 五子棋随机开局的灰色障碍子 */
-    public static final int SLOT_GOMOKU_GRAY = 6;
-    public static final int SLOT_FLIGHT_RED = 7;
-    public static final int SLOT_FLIGHT_YELLOW = 8;
-    public static final int SLOT_FLIGHT_BLUE = 9;
-    public static final int SLOT_FLIGHT_GREEN = 10;
+    public static final int SLOT_GOMOKU_GRAY = SkinSlots.SLOT_GOMOKU_GRAY;
+    public static final int SLOT_FLIGHT_RED = SkinSlots.SLOT_FLIGHT_RED;
+    public static final int SLOT_FLIGHT_YELLOW = SkinSlots.SLOT_FLIGHT_YELLOW;
+    public static final int SLOT_FLIGHT_BLUE = SkinSlots.SLOT_FLIGHT_BLUE;
+    public static final int SLOT_FLIGHT_GREEN = SkinSlots.SLOT_FLIGHT_GREEN;
     /** 萨米板棋：护王方（瑞典，含国王） */
-    public static final int SLOT_TABLUT_SWEDE = 11;
+    public static final int SLOT_TABLUT_SWEDE = SkinSlots.SLOT_TABLUT_SWEDE;
     /** 萨米板棋：捉王方（莫斯科） */
-    public static final int SLOT_TABLUT_MUSCOVITE = 12;
-    public static final int SLOT_COUNT = 13;
+    public static final int SLOT_TABLUT_MUSCOVITE = SkinSlots.SLOT_TABLUT_MUSCOVITE;
+    /** 旧版内置槽位总数，保留编译期常量；运行时分配用 {@link #slotCount()}。 */
+    public static final int SLOT_COUNT = SkinSlots.LEGACY_COUNT;
+
+    /** 公共启动阶段注册，注册时仅保存 ID，冻结后才分配扩展下标。 */
+    public static void registerSlot(String id, String label) { SkinSlots.register(id, label); }
+    /** 由框架在公共注册结束、构造棋盘或菜单之前调用。 */
+    public static void freezeSlots() { SkinSlots.freeze(); }
+    public static int slotCount() { return SkinSlots.count(); }
+    public static String slotId(int slot) { return SkinSlots.id(slot); }
+    public static int slotIndex(String id) { return SkinSlots.index(id); }
+    public static String slotKey(int slot) { return SkinSlots.key(slot); }
 
     /** 该棋子不吃皮肤（井字棋走自己的贴图、骰子走本模组贴图）—— 与框架接口同源 */
     public static final int NO_SLOT = BoardGameLogic.NO_SKIN_SLOT;
@@ -75,29 +82,16 @@ public final class SkinData {
      * 太长了会被截断，玩家就看不到当前材质了。
      */
     public static String slotLabel(int slot) {
-        return switch (slot) {
-            case SLOT_BOARD -> "棋盘";
-            case SLOT_CHINESE -> "象棋";
-            case SLOT_CHESS_WHITE -> "白子";
-            case SLOT_CHESS_BLACK -> "黑子";
-            case SLOT_GOMOKU_BLACK -> "黑棋";
-            case SLOT_GOMOKU_WHITE -> "白棋";
-            case SLOT_GOMOKU_GRAY -> "灰棋";
-            case SLOT_FLIGHT_RED -> "红队";
-            case SLOT_FLIGHT_YELLOW -> "黄队";
-            case SLOT_FLIGHT_BLUE -> "蓝队";
-            case SLOT_FLIGHT_GREEN -> "绿队";
-            case SLOT_TABLUT_SWEDE -> "护王方";
-            case SLOT_TABLUT_MUSCOVITE -> "捉王方";
-            default -> "样式";
-        };
+        return SkinSlots.label(slot);
     }
 
     // ── 解析与校验 ──
 
     /** 空串 / 空白 → null。网络上用空串表示「未设」（ByteBuf 编不了 null） */
     public static String blankToNull(String id) {
-        return id == null || id.isBlank() ? null : id;
+        if (id == null || id.isBlank()) return null;
+        // 某些旧 matN 转存的 skinN 是原版贴图路径，而不是方块注册号。
+        return id.startsWith("minecraft:block/") ? "minecraft:" + id.substring("minecraft:block/".length()) : id;
     }
 
     /** 物品堆 → 方块 ID；不是方块物品返回 null。GUI 的真槽位用它把物品翻译成皮肤。 */
@@ -148,9 +142,9 @@ public final class SkinData {
         return switch (legacyName) {
             case "oak" -> null;
             case "polished_granite", "polished_diorite", "polished_andesite",
-                 "polished_deepslate", "polished_blackstone" -> "minecraft:block/" + legacyName;
+                 "polished_deepslate", "polished_blackstone" -> "minecraft:" + legacyName;
             case "spruce", "birch", "acacia", "dark_oak", "cherry", "pale_oak" ->
-                    "minecraft:block/stripped_" + legacyName + "_log";
+                    "minecraft:stripped_" + legacyName + "_log";
             default -> null;
         };
     }

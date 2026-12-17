@@ -37,6 +37,26 @@ void run() {
         if (occ(p, corner[0], corner[1]) != 1) throw new RuntimeException("队 " + t + " 机库首格应为 1 架");
     }
 
+    // 满机库直接被吃：四队各测四个落点，返航只能叠到另外三格，不能被落子覆盖。
+    int teams = FlightChessLogic.TEAM_COUNT;
+    for (int defender = 0; defender < teams; defender++) {
+        int attacker = (defender + 1) % teams;
+        int[] from = FlightChessLogic.hangarCorner(attacker);
+        int[] home = FlightChessLogic.hangarCorner(defender);
+        for (int dr = 0; dr < 2; dr++) for (int dc = 0; dc < 2; dc++) {
+            int[] board = fresh();
+            int r = home[0] + dr, c = home[1] + dc;
+            move(board, from[0], from[1], r, c, false);
+            if (occ(board, r, c) != 1 || cnt(board, r, c, attacker) != 1)
+                throw new RuntimeException("机库落点应只留进攻方一架：" + r + "," + c);
+            for (int t = 0; t < teams; t++) {
+                int total = 0;
+                for (int value : board) total += FlightChessLogic.count(value, t);
+                if (total != 4) throw new RuntimeException("吃机库 " + r + "," + c + " 后队 " + t + " 应有 4 架，实际 " + total);
+            }
+        }
+    }
+
     // 2) 骰子初始 1；点骰子掷出 1..6
     if (FlightChessLogic.INSTANCE.faceOf(p[FlightChessLogic.DICE_CELL]) != 1) throw new RuntimeException("骰子初始应为 1");
     FlightChessLogic.INSTANCE.onClick(p, BoardGameLogic.Selection.NONE, 7, 7, false);
@@ -163,7 +183,7 @@ void run() {
     int[] same = fresh();
     if (!BoardGameLogic.detectMove(g11, same, same.clone()).isEmpty()) throw new RuntimeException("棋盘没变时不该认出移动");
 
-    System.out.println("\n全部通过: 机库/骰子/堆叠/一次一架/默认吃子/和平混编/混编下只吃敌方/老编码/编解码/叠内换人/动画认步");
+    System.out.println("\n全部通过: 机库/返航避开落点与数量守恒/骰子/堆叠/一次一架/默认吃子/和平混编/混编下只吃敌方/老编码/编解码/叠内换人/动画认步");
 }
 
 // 结果写到文件里：Windows 控制台的编码会把中文输出搅成乱码，读文件最稳

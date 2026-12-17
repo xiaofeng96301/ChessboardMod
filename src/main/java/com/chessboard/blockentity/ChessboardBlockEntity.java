@@ -4,7 +4,14 @@ import com.chessboard.SkinData;
 import com.chessboard.block.ChessboardBlock;
 import com.chessboard.api.BoardGameLogic;
 import com.chessboard.api.BoardGameLogic.ClickResult;
-import com.chessboard.game.FlightChessLogic;
+import com.chessboard.board.BoardHistory;
+import com.chessboard.board.BoardData;
+import com.chessboard.board.BoardMotion;
+import com.chessboard.api.DiceBoard;
+import com.chessboard.api.event.BoardEvent;
+import com.chessboard.api.event.BoardEvents;
+import com.chessboard.setup.BoardSetups;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.component.DataComponentGetter;
@@ -22,14 +29,10 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.storage.ValueInput;
 import net.minecraft.world.level.storage.ValueOutput;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Deque;
 import java.util.List;
-import java.util.function.BiConsumer;
 import java.util.function.Consumer;
-import java.util.function.Function;
 
 /**
  * 通用棋盘方块实体 —— 框架核心。
@@ -46,6 +49,14 @@ public class ChessboardBlockEntity extends BlockEntity {
      */
     public static Consumer<ChessboardBlockEntity> clientDataHook = be -> {};
 
+    // 瞬时表现事件不写入世界或棋盘物品。
+    private BoardMotion motion = BoardMotion.INITIAL;
+    private boolean receivedBaseline;
+    public int motionSeq() { return motion.seq(); }
+    public int motionFrom() { return motion.from(); }
+    public int motionTo() { return motion.to(); }
+    public int motionPiece() { return motion.piece(); }
+
     private BoardGameLogic logic;
     private int[] pieces;
     private int selRow = -1, selCol = -1;
@@ -57,21 +68,7 @@ public class ChessboardBlockEntity extends BlockEntity {
      * 绕完一圈再点才取消选中；单颗格子行为不变（点了就是取消选中）。
      */
     private int selIdx = 0;
-    /**
-     * 历史：每条是**「变了的格子 + 它的旧值」**的增量记录 {@code [n, idx, oldValue, idx, oldValue, ...]}。
-     *
-     * <p>早先是固定 5 个 int 的差值记录（{@code from/to/captured}），只够还原一个格子 ——
-     * 飞行棋默认开局的吃子会把多架飞机送回<b>多个</b>机库格，那种记录还原不了。
-     * 换成「变化格子列表」之后：普通走子就 2 个格子（和原来等价）、吃子回库自动带上最多 4 个机库格，
-     * 而且对其它棋类一行都不用改。
-     *
-     * <p>不用「整盘快照」是因为它会进 {@link #collectImplicitComponents} 的物品组件：
-     * 225 个 int × 100 步 ≈ 180 KB 塞进 ItemStack，每次同步都带着走，太重。
-     */
-    private final Deque<int[]> history = new ArrayDeque<>();
-
-    /** 历史上限：整盘快照每步 {@code rows*cols} 个 int，不封顶会一直涨 */
-    private static final int MAX_HISTORY = 100;
+    private final BoardHistory history = new BoardHistory();
 
     /**
      * 飞行棋的「和平开局」标志（false = 默认开局）。
@@ -93,11 +90,23 @@ public class ChessboardBlockEntity extends BlockEntity {
      * <b>一律默认关</b>，要在界面里打开；存盘 key {@code winFx}。
      */
     private boolean winFx = false;
+    private boolean classicModel;
+
+    public boolean classicModel() { return classicModel; }
+
+    public boolean setClassicModel(boolean classic) {
+        if (!gameLogic().supportsClassicModel()) return false;
+        if (classicModel != classic) {
+            classicModel = classic;
+            notifyChange();
+        }
+        return true;
+    }
     /**
      * 各槽位的皮肤（方块 ID，null = 未设 = 用模型自带贴图）。
      * 槽位含义见 {@link SkinData}：0 棋盘、1..6 各棋类阵营、7..10 飞行棋四队。
      */
-    private final String[] skins = new String[SkinData.SLOT_COUNT];
+    private final String[] skins = new String[SkinData.slotCount()];
 
     public ChessboardBlockEntity(BlockPos pos, BlockState state) {
         super(TYPE, pos, state);
@@ -162,6 +171,7 @@ public class ChessboardBlockEntity extends BlockEntity {
 
     public void handleClick(int clickRow, int clickCol) {
         BoardGameLogic g = gameLogic();
+        if (level != null && level.isClientSide()) return;
         // 点已经选中的那一格：如果是一叠（一格多颗），就轮换到下一颗 ——
         // 否则叠里队号不是最小的那些棋子永远点不到（旧实现的漏洞）。
         // 绕完一圈再点才真的取消选中；单颗格子照旧交给规则返回 Deselect，行为一个字不变。
@@ -169,6 +179,7 @@ public class ChessboardBlockEntity extends BlockEntity {
             int count = g.occupancy(pieces[idx(clickRow, clickCol)]);
             if (count > 1 && selIdx + 1 < count) {
                 selIdx++;
+                motion = motion.next();
                 notifyChange();
                 return;
             }
@@ -177,69 +188,59 @@ public class ChessboardBlockEntity extends BlockEntity {
 
         ClickResult r = g.onClick(pieces, new BoardGameLogic.Selection(selRow, selCol, selIdx),
                 clickRow, clickCol, peaceful);
+        BoardMotion nextMotion = null;
         switch (r) {
             case ClickResult.Select(int rw, int cl) -> { selRow = rw; selCol = cl; selIdx = 0; }
             case ClickResult.Deselect() -> { selRow = -1; selCol = -1; selIdx = 0; }
             // 掷骰：点数已由规则写进 pieces，不进历史（骰子不可悔）、不改选中
-            case ClickResult.Roll() -> {}
+            case ClickResult.Roll() -> nextMotion = motion.roll(g instanceof DiceBoard dice ? dice.diceCell() : idx(clickRow, clickCol));
             case ClickResult.Move(int fr, int fc, int tr, int tc) -> {
-                pushDiff(before);
+                int source = idx(fr, fc);
+                int layer = selIdx >= 0 && selIdx < g.occupancy(before[source]) ? selIdx : 0;
+                nextMotion = motion.move(source, idx(tr, tc), g.pieceAt(before[source], layer));
+                history.record(before, pieces);
                 selRow = -1; selCol = -1; selIdx = 0;
             }
-            case ClickResult.Place(int rw, int cl) -> pushDiff(before);
-            case ClickResult.None() -> {}
+            case ClickResult.Place(int rw, int cl) -> history.record(before, pieces);
+            case ClickResult.None() -> { return; }
             case ClickResult.Flip(int rw, int cl) -> {
                 pieces[idx(rw, cl)] = g.onFlip(pieces[idx(rw, cl)]);
                 selRow = -1; selCol = -1; selIdx = 0;
             }
         }
+        motion = nextMotion != null ? nextMotion : motion.next();
         notifyChange();
-    }
-
-    /**
-     * 和点击前的状态比对，把变了的格子记成一条增量历史并入栈。
-     *
-     * <p>不按棋类写「谁从哪走到哪」的专用记录，而是直接 diff：这样飞行棋吃子时被挪进机库的
-     * 那几格会自动被记上，其它棋类拿到的结果和原来的 from/to/captured 逐位等价。
-     * 一次点击 225 格的比对（用户操作频率）可以忽略。没变化就不记（比如单纯的选中/取消）。
-     */
-    private void pushDiff(int[] before) {
-        int changed = 0;
-        for (int i = 0; i < pieces.length; i++) if (pieces[i] != before[i]) changed++;
-        if (changed == 0) return;
-        int[] rec = new int[1 + changed * 2];
-        rec[0] = changed; // 记录里存的「变化格子数」；后半段成对出现 idx/旧值
-        int k = 1;
-        for (int i = 0; i < pieces.length; i++) {
-            if (pieces[i] != before[i]) {
-                rec[k++] = i;
-                rec[k++] = before[i];
+        if (BoardEvents.hasListeners()) {
+            switch (r) {
+                case ClickResult.Move m -> publish(before, BoardEvent.Kind.MOVE, motion.from(), motion.to(), motion.piece(), "");
+                case ClickResult.Place(int row, int col) -> publish(before, BoardEvent.Kind.PLACE, -1, idx(row,col), pieces[idx(row,col)], "");
+                case ClickResult.Flip(int row, int col) -> publish(before, BoardEvent.Kind.FLIP, -1, idx(row,col), pieces[idx(row,col)], "");
+                case ClickResult.Roll roll -> publish(before, BoardEvent.Kind.ROLL, -1, motion.to(),
+                        g instanceof DiceBoard dice ? dice.faceOf(pieces[motion.to()]) : 0, "");
+                default -> { }
             }
         }
-        history.push(rec);
-        while (history.size() > MAX_HISTORY) history.removeLast();
     }
 
-    // ── 悔棋/重置 ──
-
     public boolean undoMove() {
-        if (history.isEmpty()) return false;
-        int[] rec = history.pop();
-        // 逆着写回旧值：吃子回库改动的多个机库格也在里面
-        for (int k = 1; k + 1 < rec.length; k += 2) {
-            int idx = rec[k];
-            if (idx >= 0 && idx < pieces.length) pieces[idx] = rec[k + 1];
-        }
-        gameLogic().onUndo(); // 落子类需要还原下子方（它可能在数组之外）
+        gameLogic();
+        int[] before = BoardEvents.hasListeners() ? pieces.clone() : null;
+        if (!history.undo(pieces)) return false;
+        gameLogic().onUndo();
         selRow = -1; selCol = -1; selIdx = 0;
+        motion = motion.next();
         notifyChange();
+        publish(before, BoardEvent.Kind.UNDO, -1, -1, 0, "");
         return true;
     }
 
     /** 导入代码。解析失败返回 false，且<b>棋盘保持原样</b>（不会像以前那样被乱码清盘） */
     public boolean importCode(String code) {
-        if (!gameLogic().decodePieces(pieces, code)) return false;
+        BoardGameLogic g = gameLogic();
+        int[] before = BoardEvents.hasListeners() ? pieces.clone() : null;
+        if (!g.decodePieces(pieces, code)) return false;
         resetState();
+        publish(before, BoardEvent.Kind.IMPORT, -1, -1, 0, "");
         return true;
     }
 
@@ -276,18 +277,40 @@ public class ChessboardBlockEntity extends BlockEntity {
             System.arraycopy(before, 0, pieces, 0, pieces.length);
             return false;
         }
+        BoardSetups.apply(this, mode, pieces);
         history.clear();
-        for (int[] rec : staged) history.push(rec);   // 开局自带的历史增量（五子棋随机开局逐颗登记）
+        for (int[] rec : staged) history.stage(rec, pieces.length);   // 开局自带的历史增量（五子棋随机开局逐颗登记）
         peaceful = (result == BoardGameLogic.Start.FLAGGED);
         selRow = -1; selCol = -1; selIdx = 0;
+        motion = motion.next();
         notifyChange();
+        publish(before, "reset".equals(mode) ? BoardEvent.Kind.RESET : BoardEvent.Kind.START, -1, -1, 0, mode);
         return true;
+    }
+
+    private void publish(int[] before, BoardEvent.Kind kind, int from, int to, int value, String mode) {
+        if (before == null || level == null || level.isClientSide() || !BoardEvents.hasListeners()) return;
+        var source = new BoardEvent.Source(level.dimension().toString(), worldPosition.getX(), worldPosition.getY(),
+                worldPosition.getZ(), BuiltInRegistries.BLOCK.getKey(getBlockState().getBlock()).toString());
+        var event = BoardEvent.between(source, kind, before, pieces, from, to, value, mode);
+        boolean captured = false;
+        if (kind == BoardEvent.Kind.MOVE) {
+            BoardGameLogic g = gameLogic();
+            for (var change : event.changes()) {
+                if (change.cell() == from) continue;
+                int delta = g.occupancy(change.after()) - g.occupancy(change.before());
+                if (delta < (change.cell() == to ? 1 : 0)) { captured = true; break; }
+            }
+        }
+        BoardEvents.post(event);
+        if (captured) BoardEvents.post(new BoardEvent(source, BoardEvent.Kind.CAPTURE, event.changes(), from, to, value, mode));
     }
 
     /** 清空选中与历史并通知同步（重置/导入/开局共用） */
     private void resetState() {
         history.clear();
         selRow = -1; selCol = -1; selIdx = 0;
+        motion = motion.next();
         notifyChange();
     }
 
@@ -296,71 +319,25 @@ public class ChessboardBlockEntity extends BlockEntity {
         if (level != null) level.sendBlockUpdated(worldPosition, getBlockState(), getBlockState(), 3);
     }
 
-    // ── 历史扁平化工具 ──
-
-    /** 历史扁平化：每条前面放一个长度，读回时用来判格式 */
-    private int[] flattenHistory() {
-        if (history.isEmpty()) return null;
-        int total = 0;
-        for (int[] rec : history) total += 1 + rec.length;
-        int[] flat = new int[total];
-        int i = 0;
-        for (int[] rec : history) {
-            flat[i++] = rec.length;
-            System.arraycopy(rec, 0, flat, i, rec.length);
-            i += rec.length;
-        }
-        return flat;
+    private void writeBoard(BoardData.Output out, boolean persistent) {
+        gameLogic();
+        BoardData.write(out, pieces, new BoardData.Settings(selRow, selCol, selIdx, peaceful, winFx, classicModel),
+                skins, persistent ? history : null);
     }
 
-    /**
-     * 还原历史。
-     *
-     * <p>老格式是每步固定的 5 个 int（fromRow/fromCol/toRow/toCol/captured），长度对不上
-     * ⇒ <b>整条丢弃</b>：只丢悔棋栈，棋盘本身不受影响（升级的代价，写在这儿免得以后当 bug 查）。
-     */
-    private void restoreHistory(int[] flat) {
-        history.clear();
-        if (flat == null) return;
-        List<int[]> recs = new ArrayList<>();
-        int i = 0;
-        while (i < flat.length) {
-            int len = flat[i];
-            // 合法记录：长度是奇数（1 + 2n）且至少 3（一个格子），并且不越界
-            if (len < 3 || len % 2 == 0 || i + 1 + len > flat.length) return;
-            int[] rec = new int[len];
-            System.arraycopy(flat, i + 1, rec, 0, len);
-            recs.add(rec);
-            i += 1 + len;
-        }
-        // 扁平化是按「新 → 旧」写的，而 push 插队首：倒着 push 才能让队首仍是最新那条
-        for (int k = recs.size() - 1; k >= 0; k--) history.push(recs.get(k));
-        while (history.size() > MAX_HISTORY) history.removeLast();
+    private void readBoard(BoardData.Input in, boolean persistent, boolean resetMissing) {
+        BoardGameLogic g = gameLogic();
+        var settings = BoardData.read(in, pieces, skins, persistent ? history : null,
+                SkinData::legacyMaterialSkin, resetMissing ? g::initBoard : null);
+        for (int i = 0; i < skins.length; i++) skins[i] = SkinData.blankToNull(skins[i]);
+        selRow = settings.row(); selCol = settings.col(); selIdx = settings.index();
+        peaceful = settings.peaceful(); winFx = settings.winFx();
+        classicModel = settings.classicModel() && g.supportsClassicModel();
     }
 
-    // ── 持久化 ──
-
-    /** 序列化非空皮肤槽位（key: "skinN"） */
-    private void writeSkin(BiConsumer<String, String> sink) {
-        for (int i = 0; i < skins.length; i++) {
-            if (skins[i] != null) sink.accept("skin" + i, skins[i]);
-        }
-    }
-
-    /**
-     * 读取皮肤槽位（缺失 = 未设）。
-     *
-     * <p>顺带做一次**老数据迁移**：新系统上线前存的是 {@code mat<i>}（棋子材质的枚举名，
-     * 槽位 0..5），把它映射成方块 ID 填到新槽位 {@code i+1}（新表把「棋盘」插在了最前面）。
-     * 只读不写回，老键从此变成惰性数据。
-     */
-    private void readSkin(Function<String, String> getter) {
-        for (int i = 0; i < skins.length; i++) skins[i] = SkinData.blankToNull(getter.apply("skin" + i));
-        for (int i = 0; i + 1 < skins.length; i++) {
-            if (skins[i + 1] != null) continue;
-            String legacy = SkinData.legacyMaterialSkin(getter.apply("mat" + i));
-            if (legacy != null) skins[i + 1] = legacy;
-        }
+    private static BoardData.Input boardInput(ValueInput in) {
+        return new BoardData.Input(in::getIntOr, key -> in.getIntArray(key).orElse(null),
+                key -> in.getString(key).orElse(null));
     }
 
     /** 是否设过皮肤（决定棋盘掉落物要不要带皮肤数据） */
@@ -371,74 +348,34 @@ public class ChessboardBlockEntity extends BlockEntity {
         return false;
     }
 
-    /** 读取棋子数组（长度不符则忽略，保持现有棋盘） */
-    private void loadPieces(int[] loaded) {
-        if (loaded != null && loaded.length == pieces.length)
-            System.arraycopy(loaded, 0, pieces, 0, pieces.length);
-    }
-
     @Override
     protected void saveAdditional(ValueOutput out) {
         super.saveAdditional(out);
-        gameLogic();
-        out.putIntArray("pieces", pieces);
-        out.putInt("selRow", selRow);
-        out.putInt("selCol", selCol);
-        out.putInt("selIdx", selIdx);
-        // 模式永远写：老存档靠「这个 key 在不在」判定飞行棋的老编码（见 migrateLegacyFlight）
-        out.putInt("flightMode", peaceful ? 1 : 0);
-        out.putInt("winFx", winFx ? 1 : 0);
-        writeSkin(out::putString);
-        int size = history.size();
-        out.putInt("histSize", size);
-        if (size > 0) out.putIntArray("hist2", flattenHistory());
+        writeBoard(new BoardData.Output(out::putInt, out::putIntArray, out::putString), true);
     }
 
     @Override
     protected void loadAdditional(ValueInput in) {
         super.loadAdditional(in);
-        gameLogic();
-        int[] loaded = in.getIntArray("pieces").orElse(null);
-        if (loaded != null && loaded.length == pieces.length) System.arraycopy(loaded, 0, pieces, 0, pieces.length);
-        else gameLogic().initBoard(pieces);
-        selRow = in.getIntOr("selRow", -1);
-        selCol = in.getIntOr("selCol", -1);
-        selIdx = in.getIntOr("selIdx", 0);
-        peaceful = in.getIntOr("flightMode", 0) == 1;
-        winFx = in.getIntOr("winFx", 0) == 1;               // 老存档没这个 key → 默认关
-        readSkin(key -> in.getString(key).orElse(null));
-        // 新 key hist2（格子增量记录）。老 key "history" 是 5-int 差值格式，读不回，丢掉即可
-        int histSize = in.getIntOr("histSize", 0);
-        if (histSize > 0) restoreHistory(in.getIntArray("hist2").orElse(null));
-        if (level != null && level.isClientSide()) clientDataHook.accept(this);
+        readBoard(boardInput(in), true, true);
     }
 
     @Override
     public CompoundTag getUpdateTag(HolderLookup.Provider reg) {
         CompoundTag tag = super.getUpdateTag(reg);
-        gameLogic();
-        tag.putIntArray("pieces", pieces);
-        tag.putInt("selRow", selRow);
-        tag.putInt("selCol", selCol);
-        tag.putInt("selIdx", selIdx);
-        tag.putInt("flightMode", peaceful ? 1 : 0);
-        tag.putInt("winFx", winFx ? 1 : 0);
-        writeSkin(tag::putString);
+        var out = new BoardData.Output(tag::putInt, tag::putIntArray, tag::putString);
+        writeBoard(out, false);
+        motion.write(out);
         return tag;
     }
 
     @Override
     public void handleUpdateTag(ValueInput in) {
-        super.handleUpdateTag(in);
-        gameLogic();
-        loadPieces(in.getIntArray("pieces").orElse(null));
-        selRow = in.getIntOr("selRow", -1);
-        selCol = in.getIntOr("selCol", -1);
-        selIdx = in.getIntOr("selIdx", 0);
-        peaceful = in.getIntOr("flightMode", 0) == 1;
-        winFx = in.getIntOr("winFx", 0) == 1;               // 判定在客户端做，这个开关必须同步过来
-        readSkin(key -> in.getString(key).orElse(null));
-        // 数据变化 → 更新动画状态并重建所在区块几何
+        // 同步标签由本实体解析一次，不经 loadAdditional 恢复世界历史。
+        var data = boardInput(in);
+        readBoard(data, false, false);
+        motion = BoardMotion.read(data, !receivedBaseline);
+        receivedBaseline = true;
         if (level != null && level.isClientSide()) clientDataHook.accept(this);
     }
 
@@ -447,12 +384,10 @@ public class ChessboardBlockEntity extends BlockEntity {
 
     @Override
     public void onDataPacket(Connection net, ValueInput in) {
-        super.onDataPacket(net, in);
         if (level != null && level.isClientSide()) handleUpdateTag(in);
     }
 
-    // ── 数据组件 ──
-
+    // ── 物品组件 ──
     @Override
     protected void collectImplicitComponents(DataComponentMap.Builder builder) {
         super.collectImplicitComponents(builder);
@@ -461,21 +396,12 @@ public class ChessboardBlockEntity extends BlockEntity {
         gameLogic().initBoard(init);
         // 皮肤 / 和平标志也算「数据」：只设了皮肤或只切了和平开局、还没落子的棋盘，
         // 挖掉后也得带着走 —— 否则玩家会发现「和平开局后一步没走，挖起来再放下就变回默认开局了」
-        boolean hasProgress = hasSkin() || peaceful || winFx
+        boolean hasProgress = hasSkin() || peaceful || winFx || classicModel
                 || !Arrays.equals(pieces, init) || !history.isEmpty();
         if (!hasProgress) return;
 
         CompoundTag tag = new CompoundTag();
-        tag.putIntArray("pieces", pieces);
-        tag.putInt("selRow", selRow);
-        tag.putInt("selCol", selCol);
-        tag.putInt("selIdx", selIdx);
-        tag.putInt("flightMode", peaceful ? 1 : 0);
-        tag.putInt("winFx", winFx ? 1 : 0);
-        writeSkin(tag::putString);
-        tag.putInt("histSize", history.size());
-        int[] flat = flattenHistory();
-        if (flat != null) tag.putIntArray("hist2", flat);
+        writeBoard(new BoardData.Output(tag::putInt, tag::putIntArray, tag::putString), true);
         builder.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
     }
 
@@ -483,15 +409,8 @@ public class ChessboardBlockEntity extends BlockEntity {
     protected void applyImplicitComponents(DataComponentGetter input) {
         super.applyImplicitComponents(input);
         CompoundTag tag = input.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
-        gameLogic();
-        if (tag.contains("pieces")) loadPieces(tag.getIntArray("pieces").orElse(null));
-        selRow = tag.getInt("selRow").orElse(-1);
-        selCol = tag.getInt("selCol").orElse(-1);
-        selIdx = tag.getInt("selIdx").orElse(0);
-        peaceful = tag.getInt("flightMode").orElse(0) == 1;
-        tag.getInt("winFx").ifPresent(v -> winFx = v == 1);   // 物品上没有这个 key → 默认关
-        readSkin(key -> tag.getString(key).orElse(null));
-        int histSize = tag.getInt("histSize").orElse(0);
-        if (histSize > 0 && tag.contains("hist2")) restoreHistory(tag.getIntArray("hist2").orElse(null));
+        if (tag.isEmpty()) return;
+        readBoard(new BoardData.Input((key, fallback) -> tag.getInt(key).orElse(fallback),
+                key -> tag.getIntArray(key).orElse(null), key -> tag.getString(key).orElse(null)), true, false);
     }
 }

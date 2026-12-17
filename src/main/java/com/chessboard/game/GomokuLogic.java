@@ -1,6 +1,6 @@
 package com.chessboard.game;
 
-import com.chessboard.SkinData;
+import com.chessboard.api.skin.SkinSlots;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -33,15 +33,12 @@ public class GomokuLogic implements PlaceGameLogic {
     /** 灰子（随机开局障碍） */
     public static final int GRAY = 3;
 
-    private int nextSide = 0; // 0=黑先, 1=白
-
     @Override public int rows() { return ROWS; }
     @Override public int cols() { return COLS; }
 
     @Override
     public void initBoard(int[] p) {
         Arrays.fill(p, 0);
-        nextSide = 0;
     }
 
     @Override public String pieceName(int piece) { return ""; } // 五子棋不渲染文字
@@ -58,13 +55,13 @@ public class GomokuLogic implements PlaceGameLogic {
     // 不放这里是为了让规则类保持纯 Java，能脱离 Minecraft 跑 jshell 自测。
 
     @Override public int skinSlot(int piece) {
-        if (isGray(piece)) return SkinData.SLOT_GOMOKU_GRAY;
-        return side(piece) == 0 ? SkinData.SLOT_GOMOKU_BLACK : SkinData.SLOT_GOMOKU_WHITE;
+        if (isGray(piece)) return SkinSlots.SLOT_GOMOKU_GRAY;
+        return side(piece) == 0 ? SkinSlots.SLOT_GOMOKU_BLACK : SkinSlots.SLOT_GOMOKU_WHITE;
     }
 
     @Override public int[] skinSlots() {
-        return new int[]{SkinData.SLOT_BOARD, SkinData.SLOT_GOMOKU_BLACK,
-                SkinData.SLOT_GOMOKU_WHITE, SkinData.SLOT_GOMOKU_GRAY};
+        return new int[]{SkinSlots.SLOT_BOARD, SkinSlots.SLOT_GOMOKU_BLACK,
+                SkinSlots.SLOT_GOMOKU_WHITE, SkinSlots.SLOT_GOMOKU_GRAY};
     }
 
     @Override
@@ -130,12 +127,10 @@ public class GomokuLogic implements PlaceGameLogic {
         return null;
     }
 
-    @Override public int nextStone() { return nextSide == 0 ? BLACK : WHITE; }
-
-    @Override public void toggleSide() { nextSide ^= 1; }
-
-    @Override public void onUndo() { toggleSide(); }
+    @Override public int firstStone() { return BLACK; }
+    @Override public int secondStone() { return WHITE; }
 
     /** 有连五效果 → 界面上给一个开关（新棋盘默认关，要看得自己打开） */
     @Override public boolean winToggleable() { return true; }
+    @Override public boolean supportsClassicModel() { return true; }
 }

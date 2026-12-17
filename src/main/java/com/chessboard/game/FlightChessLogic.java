@@ -1,6 +1,6 @@
 package com.chessboard.game;
 
-import com.chessboard.SkinData;
+import com.chessboard.api.skin.SkinSlots;
 import com.chessboard.api.BoardGameLogic;
 import com.chessboard.api.DiceBoard;
 
@@ -244,12 +244,12 @@ public class FlightChessLogic implements BoardGameLogic, DiceBoard {
      * 必须先判骰子 —— {@code side()} 对骰子返回 0，不判就会误映射到红队槽。
      */
     @Override public int skinSlot(int piece) {
-        return isDice(piece) ? NO_SKIN_SLOT : SkinData.SLOT_FLIGHT_RED + side(piece);
+        return isDice(piece) ? NO_SKIN_SLOT : SkinSlots.SLOT_FLIGHT_RED + side(piece);
     }
 
     @Override public int[] skinSlots() {
-        return new int[]{SkinData.SLOT_BOARD, SkinData.SLOT_FLIGHT_RED, SkinData.SLOT_FLIGHT_YELLOW,
-                SkinData.SLOT_FLIGHT_BLUE, SkinData.SLOT_FLIGHT_GREEN};
+        return new int[]{SkinSlots.SLOT_BOARD, SkinSlots.SLOT_FLIGHT_RED, SkinSlots.SLOT_FLIGHT_YELLOW,
+                SkinSlots.SLOT_FLIGHT_BLUE, SkinSlots.SLOT_FLIGHT_GREEN};
     }
 
     @Override
@@ -342,7 +342,7 @@ public class FlightChessLogic implements BoardGameLogic, DiceBoard {
         if (dest != 0 && !peaceful) {
             // 默认开局：整格**敌方**全吃回机库。注意不能把整格清空 ——
             // 混编格（和平局留下来的、或机库挤兑叠出来的）里可能同时有我和敌人，我方要留在原地
-            sendHome(dest, pieces, team);
+            sendHome(dest, pieces, team, cell);
             dest = withCount(0, team, count(dest, team)); // 落点只剩我方那几架
         }
         pieces[cell] = addPlane(dest, team);
@@ -367,21 +367,22 @@ public class FlightChessLogic implements BoardGameLogic, DiceBoard {
      * <p>{@code keepTeam} 那一队留在原地 —— 混编格（和平局留下来的、或机库被挤兑叠出来的）
      * 里可能同时有我和敌人，整格清空会把我方也送回家。
      */
-    private void sendHome(int cellValue, int[] pieces, int keepTeam) {
+    private void sendHome(int cellValue, int[] pieces, int keepTeam, int landingCell) {
         for (int t = 0; t < TEAM_COUNT; t++) {
             if (t == keepTeam) continue;
-            for (int i = count(cellValue, t); i > 0; i--) putInHangar(pieces, t);
+            for (int i = count(cellValue, t); i > 0; i--) putInHangar(pieces, t, landingCell);
         }
     }
 
-    /** 把一架 t 队飞机放进它的 2×2 机库：优先空位，四格都占着就叠在已有的一格上 */
-    private void putInHangar(int[] pieces, int team) {
+    /** 把一架 t 队飞机放进它的 2×2 机库：避开落点，优先选本队飞机最少的格子 */
+    private void putInHangar(int[] pieces, int team, int landingCell) {
         int[] corner = hangarCorner(team);
         int best = -1;
         outer:
         for (int dr = 0; dr < 2; dr++) {
             for (int dc = 0; dc < 2; dc++) {
                 int cell = idx(corner[0] + dr, corner[1] + dc);
+                if (cell == landingCell) continue; // 落点随后会写入进攻方，返航到这里会被覆盖
                 int c = count(pieces[cell], team);
                 if (c == 0) { best = cell; break outer; }
                 if (best < 0 || c < count(pieces[best], team)) best = cell;
@@ -432,7 +433,11 @@ public class FlightChessLogic implements BoardGameLogic, DiceBoard {
     public boolean decodePieces(int[] pieces, String code) {
         if (code == null) return false;
         if (!code.startsWith(CODE_V2)) {
-            return BoardGameLogic.super.decodePieces(pieces, code); // 老 "fx" 码
+            // 旧版导出允许单个尾零（如 fx2110）；仅在完整三元组后兼容此标记。
+            int length = code.length() - codePrefix().length();
+            if (length >= 4 && length % 3 == 1 && code.endsWith("0"))
+                code = code.substring(0, code.length() - 1);
+            return BoardGameLogic.super.decodePieces(pieces, code);
         }
         String data = code.substring(CODE_V2.length());
         if (data.length() % 6 != 0) return false; // 截断/乱码：别动棋盘

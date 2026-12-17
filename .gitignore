@@ -30,3 +30,6 @@ Thumbs.db
 repo/
 **/src/generated/**/.cache/
 __pycache__/
+
+# Ai
+design

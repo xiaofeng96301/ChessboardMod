@@ -3,6 +3,8 @@ package com.chessboard.client.renderer;
 import com.chessboard.ChessboardMod;
 import com.chessboard.api.BoardGameLogic;
 import com.chessboard.api.DiceBoard;
+import com.chessboard.api.client.PieceModelProfile;
+import com.chessboard.api.client.PieceModelRegistry;
 import com.chessboard.block.ChessChar;
 import com.chessboard.block.ChessCharBlock;
 import com.chessboard.block.FlightDiceBlock;
@@ -22,7 +24,7 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * 「这颗棋子用哪个模型」的登记表 —— 从规则层搬出来的那一层壳。
  *
- * <p><b>为什么不放在 {@link BoardGameLogic} 上</b>：那个接口（含五个规则类）是<b>纯 Java</b> 的，
+ * <p><b>为什么不放在 {@link BoardGameLogic} 上</b>：那个接口（含规则实现）是<b>纯 Java</b> 的，
  * 规则改动可以脱离 Minecraft 直接用 jshell 跑自测（{@code tools/check_flight_rules.jsh}，抓过真 bug）。
  * 一旦它的方法签名里出现 {@code BlockState}，加载规则类就得解析 Minecraft 类型，那条自测线当场就断
  * —— 2026-10-01 这次重构就撞上了。所以：
@@ -31,10 +33,9 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>「用哪个方块」放在这里按棋类登记，框架不再 switch。</li>
  * </ul>
  *
- * <p>新增棋类 = 在下面加一条 {@link #register}，不用改任何 switch、也不用碰规则接口。
- * 对外注册入口（另一个模组加棋盘）走同一条路：见计划里的 {@code BoardGames}。
+ * <p>第三方扩展推荐通过 {@link PieceModelRegistry} 注册命名模型。此处保留旧的按类注册入口。
  */
-public interface PieceModels {
+public interface PieceModels extends PieceModelProfile {
 
     /** 这颗棋子用哪个方块状态（只决定几何与属性）；{@code null} = 用框架默认棋子模型 */
     BlockState model(BoardGameLogic g, int piece);
@@ -42,15 +43,35 @@ public interface PieceModels {
     /** 叠在棋子上的第二层模型（汉字 / 飞机图标）；{@code null} = 不叠 */
     default BlockState overlay(BoardGameLogic g, int piece) { return null; }
 
+    PieceModels CLASSIC_XIANGQI = new PieceModels() {
+        public BlockState model(BoardGameLogic g, int piece) {
+            return ChessboardMod.CLASSIC_XQ.get().defaultBlockState();
+        }
+        public BlockState overlay(BoardGameLogic g, int piece) {
+            if (ChineseChessLogic.isHidden(piece)) return null;
+            var c = ChessChar.of(ChineseChessLogic.type(piece), g.side(piece));
+            return c == null ? null : ChessboardMod.CLASSIC_CHAR.get().defaultBlockState().setValue(ChessCharBlock.CHAR, c);
+        }
+    };
+    PieceModels CLASSIC_GOMOKU = (g,p) -> (GomokuLogic.isGray(p) ? ChessboardMod.CLASSIC_GRAY
+            : g.side(p) == 0 ? ChessboardMod.CLASSIC_BLACK : ChessboardMod.CLASSIC_WHITE).get().defaultBlockState();
+
+    static PieceModels of(BoardGameLogic g, boolean classic) {
+        if (classic && g instanceof ChineseChessLogic) return CLASSIC_XIANGQI;
+        if (classic && g instanceof GomokuLogic) return CLASSIC_GOMOKU;
+        return of(g);
+    }
+
     // ── 登记表 ──
 
     /**
      * 按棋类登记的表。首次访问本接口时由 {@link #builtins()} 填好（<b>接口里不能写
      * {@code static {}} 初始化块</b>，所以用静态字段的初始化表达式兜）。
      */
+    @Deprecated
     Map<Class<?>, PieceModels> REGISTRY = builtins();
 
-    /** 框架自带的五种棋。对外的模组在自己的初始化里调 {@link #register} 追加 */
+    /** 框架自带的六种棋。对外的模组在自己的初始化里调 {@link #register} 追加 */
     static Map<Class<?>, PieceModels> builtins() {
         Map<Class<?>, PieceModels> m = new ConcurrentHashMap<>();
         register(m,  ChineseChessLogic.class, new PieceModels() {
@@ -132,6 +153,12 @@ public interface PieceModels {
 
     /** 查这个棋类登记的提供者；没登记返回 {@code null}（= 用框架默认模型） */
     static PieceModels of(BoardGameLogic g) {
-        return REGISTRY.get(g.getClass());
+        PieceModels named = PieceModelRegistry.bound(g);
+        if (named != null) return named;
+        for (Class<?> type = g.getClass(); type != null; type = type.getSuperclass()) {
+            PieceModels fallback = REGISTRY.get(type);
+            if (fallback != null) return fallback;
+        }
+        return null;
     }
 }

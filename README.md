@@ -164,14 +164,15 @@ Minecraft 棋盘游戏模组：**六种棋类**（中国象棋、国际象棋、
 
 - 界面右侧按**槽位**排列：棋盘一个槽，每种棋子颜色一个槽
   （中国象棋 1 个、国际象棋 2 个、五子棋 3 个、飞行棋 4 个、板棋 2 个）
-- 把方块拖进槽里**立刻上色**；拿出来、关界面都不会退回默认，只有左边那条
-  **「重置样式」**会把方块还给你并恢复默认外观
+- 把方块拖进槽里**立刻上色**；拿出来或关界面都保留材质。右侧「重置」再次确认后归还物品并恢复默认材质。
+- 中国象棋和五子棋支持「经典 / 新版」。默认新版；切换只影响这一盘的棋子外观，不清棋局、历史或皮肤。随世界与棋盘物品保存，多人共用。
+- 左侧开局选项只选择方式，需点击「开始新局」并在 3 秒内再次确认。导入也需确认，复制读取最新局面。
 - 换棋盘样式时**底板顶面与格线图案是一起换的** —— 棋盘贴图本身只画了格子线（透明底），
   真正的底色在底板那一层，只换一层的话格子线底下会永远透出木头色
 - 样式随棋盘存进物品 NBT，挖下来再放下仍然保留
 - 骰子不吃皮肤，永远用模组自己的点数贴图
 - 换皮肤也会换掉**落子音效**：棋子用的方块是石头，落地就是石头的声音
-- **槽位编号是冻结的**（老存档里的槽位号不能变），新增棋类只能往后面**追加**
+- 内置槽位 0–12 固定。扩展通过命名 ID 注册，存档使用稳定键，客户端与服务端需安装相同槽位集合。
 
 ## 指令
 
@@ -240,10 +241,10 @@ Minecraft 棋盘游戏模组：**六种棋类**（中国象棋、国际象棋、
 所以它们都走 `ChessboardPieceGeometry` 里那一份共用变换。
 
 - `boardRenderDistance`（默认 32）只影响第 2 条路径上的动画棋子与文字
-- **四边形预算**：单个区块里棋子面数超过 `PIECE_QUAD_BUDGET`（650k 四边形）时，
-  只画棋盘本体、不画棋子并打一条 WARN。这是为了防 26.3 的顶点缓冲硬上限 ——
-  26.3 把区块顶点上传换成固定 98 MiB 的 staging buffer，**超了直接抛异常崩游戏**（不降级）。
-  按实测密度，一个区块大约能放 100~200 块满员棋盘
+- **区块段共享预算**：每个 16³ 区块段给模组额外静态几何预留 22 MiB（按 128 字节/面计 180,224 面）。
+  皮肤优先，按重建时离玩家的距离依次尝试整盘静态棋子，含叠子、字面与装饰。预算不足时跳过该盘静态棋子，不换低模，不改变棋局。
+  26.1.2 顶点上传缓冲为 32 MiB，余量供原版地形等使用。移动玩家本身不触发重新排序。
+  例如没有棋盘皮肤、排除格和额外资源包时，按 32 × 73 面计算可烘焙 77 盘满员中国象棋。
 - 界面里把方块放进皮肤槽是用**顶点色**做染色的：顶点色是乘法、8 位提亮不了，
   所以只能做「目标均色 / 源均色」的逐通道比值，源贴图里没有的通道染不出来
 
@@ -264,12 +265,32 @@ Minecraft 棋盘游戏模组：**六种棋类**（中国象棋、国际象棋、
 
 ### 自动化检查
 
+JDK 25 和 Python 环境下，运行 `bash tools/check_stages.sh`，从源码验证规则和动画，不依赖旧版 Gradle 编译产物。脚本遇错停止；事件异常隔离测试会故意记录一次警告。材质/模型测试使用替身，ABI 工具自测不代表实际双版本验收。
+
+验收范围（本轮重构）：
+
+- 登记测试从模组入口抽取 8 个棋盘定义和 12 个命令名称，运行 144 组规则组合；不代表经过实际 Brigadier 或双端容器调用。
+- 另用 `python tools/check_payload_types.py` 针对本机 26.1.2.76 游戏产物编译两个网络载荷；这不包含服务端处理器、NeoForge 加载器和游戏启动。
+- Windows 开发：双击 `运行.cmd` 启动客户端，`运行.cmd --prepare` 只准备游戏资源，`构建.cmd` 打包。脚本共用 %LOCALAPPDATA%/ChessboardModGit-Build/gradle-home，复制源码到独立工作区，游戏目录保留项目 run。日志与新 JAR 位于 build/isolated/<时间戳>/。
+- 默认把 ModDevGradle 的 NeoForge 仓库改到 ForgeCDN；原生 Gradle 命令可加 `-PuseNeoForgeCdn=false` 切回原站。
+- 26.1.2 已通过独立 Gradle 构建和客户端准备。未实机验收：26.1.2 与 26.3 游戏启动、双人同步、旧世界拆放、数据包重载、动画交接与帧耗。
+
+### 固定开局与交互协议
+
+- 用数据包覆盖 `data/chessboard/board_setup/<棋盘注册路径>/<mode>.json`，字段为 board、mode、rows、cols、pieces（行优先）。服务器重载资源后，在下次执行对应固定开局时生效；不会修改已有棋局。随机和暗棋仍使用 Java。布局无效时保留内置开局。
+- 16 份切石配方共用物品标签 #chessboard:board_materials。
+- 开局、悔棋用容器按钮，导入用 import_board 载荷；旧聊天命令保留。棋盘更新仍发送完整局面，附最后一次动作的序号、起点、终点和棋子；合并更新不是逐步回放队列。首次加载不重播。菜单双方的开局列表次序必须一致。
+- 服务端提交后可通过 BoardEvents.subscribe 监听；见 tools/events/README.md。胜利表演不是服务端终局。
+
+### 分项检查
+
 ```bash
 # 方块 / 物品 / 模型 JSON 由脚本生成，是这几类资源的唯一真相来源：
 python tools/gen_chessboard_resources.py            # 生成
 python tools/gen_chessboard_resources.py --check    # 只校验（提交前用）
 
 # 规则自测（纯 Java，不用开游戏；结果写在 build/*_result.txt）
+jshell --class-path build/classes/java/main -q tools/check_turns.jsh          # 双盘轮次、棋局码与灰子悔棋
 jshell --class-path build/classes/java/main -q tools/check_tafl_start.jsh     # 板棋开局与格心
 jshell --class-path build/classes/java/main -q tools/check_tafl_capture.jsh   # 板棋夹击吃子
 jshell --class-path build/classes/java/main -q tools/check_flight_rules.jsh   # 飞行棋规则与骰子
@@ -297,10 +318,10 @@ block / blockentity / menu / network / SkinData   框架层：面向 api 接口�
 ### 新增一种棋类要动哪些地方
 
 1. `game/` 里实现 `BoardGameLogic`（落子类可直接继承 `PlaceGameLogic`）
-2. 在 `client/renderer/PieceModels` 里**登记一条**：这个棋类用哪些方块状态当棋子模型
-3. 在 `SkinData` 里**追加**槽位编号（只能往后加，不能改号）
+2. 客户端使用 `PieceModelRegistry.register` 与 `bind` 绑定模型；保留旧规则类注册兜底。
+3. 需要新皮肤时在公共构造期调用 `SkinSlots.register(id, label)`，公共初始化冻结后通过 `SkinSlots.index(id)` 查询编号。
 4. 资源：把棋盘与棋子的模型加进 `tools/gen_chessboard_resources.py` 的字典，跑生成
-5. `ChessboardMod` 里注册棋盘方块（`registerBoard`）、物品、创造标签、以及各种开局指令
+5. 在构造期调用 `ChessboardMod.registerBoard(blocks, items, new BoardDefinition(path, framed, frameless))`。自有延迟注册器由附属模组绑定；实体和创造栏由统一登记表收集。
 6. 写一份 `tools/check_<棋类>_*.jsh` 自测 —— 规则是纯 Java，这一步很便宜
 
 框架层一行都不用改：棋盘方块、方块实体、菜单、网络、两条渲染路径都是通用的。

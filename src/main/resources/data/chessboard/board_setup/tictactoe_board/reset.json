@@ -1,0 +1,17 @@
+{
+  "board": "chessboard:tictactoe_board",
+  "mode": "reset",
+  "rows": 3,
+  "cols": 3,
+  "pieces": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ]
+}
